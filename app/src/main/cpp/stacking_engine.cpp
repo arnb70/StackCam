@@ -655,10 +655,10 @@ Java_com_arnab_stackcam_NativeStacker_alignAndFocusStack(
         LOGI("[FocusStack] align (sequential ORB+ECC ref=%zu, borderMargin=%d,%d): %lld ms",
              refIdx, invalidMarginX, invalidMarginY, elapsedMs(tAlign));
 
-        // Optional: dump aligned planes into session directory (JPEG q93, zero memory duplication)
+        // Optional: dump aligned planes into session directory (JPEG q92, zero memory duplication)
         if (!sessionPlanesDir.empty()) {
             const auto tDump = Clock::now();
-            std::vector<int> planeParams = {cv::IMWRITE_JPEG_QUALITY, 93};
+            std::vector<int> planeParams = {cv::IMWRITE_JPEG_QUALITY, 92};
             char nameBuf[64];
             for (size_t i = 0; i < nFrames; ++i) {
                 std::snprintf(nameBuf, sizeof(nameBuf), "/plane_%02zu.jpg", i);

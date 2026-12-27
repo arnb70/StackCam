@@ -97,6 +97,8 @@ fun StackCamScreen(
     onHdrEnabledChange: (Boolean) -> Unit,
     onEvStepChange: (Float) -> Unit,
     onShutterPressed: () -> Unit,
+    onConfirmLowStorageCapture: () -> Unit,
+    onDismissLowStorageWarning: () -> Unit,
     onOpenSessionViewer: () -> Unit,
     onTapToFocus: (normX: Float, normY: Float) -> Unit,
     onTransientConsumed: () -> Unit
@@ -130,6 +132,31 @@ fun StackCamScreen(
             onDismiss = onDismissCalibrationDialog,
             onCaptureDarkFrame = onCaptureDarkFrame,
             onToggleDarkFrameSubtraction = onToggleDarkFrameSubtraction
+        )
+    }
+
+    uiState.lowStorageWarningMessage?.let { warningMsg ->
+        AlertDialog(
+            onDismissRequest = onDismissLowStorageWarning,
+            containerColor = StackSurface,
+            title = { Text("Low Storage for RAW Burst", color = StackTextPrimary) },
+            text = { Text(warningMsg, color = StackTextSecondary) },
+            confirmButton = {
+                Button(
+                    onClick = onConfirmLowStorageCapture,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.primary,
+                        contentColor = MaterialTheme.colorScheme.onPrimary
+                    )
+                ) {
+                    Text("Shoot Anyway")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = onDismissLowStorageWarning) {
+                    Text("Cancel", color = StackTextSecondary)
+                }
+            }
         )
     }
 
@@ -549,8 +576,11 @@ private fun ViewfinderArea(
             }
 
             val overlayText = when (processingState) {
-                is ProcessingState.Capturing ->
+                is ProcessingState.Capturing -> if (processingState.isRaw) {
+                    "Saving RAW ${processingState.current}/${processingState.total}..."
+                } else {
                     "Capturing (${processingState.current}/${processingState.total})"
+                }
 
                 is ProcessingState.Merging -> processingState.label
                 else -> null

@@ -4,6 +4,7 @@ import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
+import android.util.LruCache
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
@@ -34,6 +35,8 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.ExpandLess
+import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.PhotoLibrary
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material3.AlertDialog
@@ -57,6 +60,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -96,11 +100,13 @@ import kotlin.math.min
 
 private const val PREVIEW_MAX_EDGE = 1800
 private const val STRIP_THUMB_EDGE = 200
+private const val PLANE_LRU_MAX_ENTRIES = 4
 
 @Composable
 fun SessionViewerScreen(
     sessions: List<SessionRecord>,
     selectedIndex: Int,
+    totalSessionsSizeBytes: Long,
     processingState: ProcessingState,
     onSelectSession: (Int) -> Unit,
     onBack: () -> Unit,
@@ -117,10 +123,25 @@ fun SessionViewerScreen(
     var isRefocusMode by remember(activeRecord?.sessionDir?.name) { mutableStateOf(false) }
     var targetPlanePos by remember(activeRecord?.sessionDir?.name) { mutableFloatStateOf(0f) }
     var showDeleteConfirm by remember { mutableStateOf(false) }
+    var showRawInfo by remember(activeRecord?.sessionDir?.name) { mutableStateOf(false) }
 
     var mergedBitmap by remember(activeRecord?.sessionDir?.name) { mutableStateOf<Bitmap?>(null) }
     var focusMapBitmap by remember(activeRecord?.sessionDir?.name) { mutableStateOf<Bitmap?>(null) }
-    val planeBitmaps = remember(activeRecord?.sessionDir?.name) { mutableStateMapOf<Int, Bitmap>() }
+    var cacheTick by remember(activeRecord?.sessionDir?.name) { mutableIntStateOf(0) }
+    val planeLruCache = remember(activeRecord?.sessionDir?.name) {
+        object : LruCache<Int, Bitmap>(PLANE_LRU_MAX_ENTRIES) {
+            override fun entryRemoved(
+                evicted: Boolean,
+                key: Int,
+                oldValue: Bitmap,
+                newValue: Bitmap?
+            ) {
+                if (evicted && newValue !== oldValue && !oldValue.isRecycled) {
+                    oldValue.recycle()
+                }
+            }
+        }
+    }
     val stripThumbs = remember { mutableStateMapOf<String, Bitmap>() }
 
     var zoomScale by remember(activeRecord?.sessionDir?.name) { mutableFloatStateOf(1f) }
@@ -137,7 +158,6 @@ fun SessionViewerScreen(
         activeRecord.metadata.frameCount >= 2 &&
         activeRecord.planeFile(0).exists()
 
-    // Snackbar feedback
     LaunchedEffect(processingState) {
         when (processingState) {
             is ProcessingState.Info -> {
@@ -154,7 +174,6 @@ fun SessionViewerScreen(
         }
     }
 
-    // Clear tap reticle after brief flash
     LaunchedEffect(tapReticle) {
         if (tapReticle != null) {
             kotlinx.coroutines.delay(900)
@@ -182,22 +201,17 @@ fun SessionViewerScreen(
         }
     }
 
-    // Preload adjacent preview planes (<= 1800px) when scrubbing in Refocus mode
+    // Preload adjacent preview planes (<= 1800px) into bounded LruCache when scrubbing
     LaunchedEffect(activeRecord?.sessionDir?.absolutePath, isRefocusMode, floor(animatedPlanePos).toInt()) {
         val rec = activeRecord ?: return@LaunchedEffect
         if (!isRefocusMode || !canRefocus) return@LaunchedEffect
         val center = floor(animatedPlanePos).toInt().coerceIn(0, rec.metadata.frameCount - 1)
-        val needed = listOf(center - 1, center, center + 1, center + 2)
+        val needed = listOf(center, center + 1, center - 1, center + 2)
             .filter { it in 0 until rec.metadata.frameCount }
-            .toSet()
 
-        // Evict far-away planes to keep RAM tight
-        val toEvict = planeBitmaps.keys.filter { it !in needed }
-        for (idx in toEvict) {
-            planeBitmaps.remove(idx)?.recycle()
-        }
+        var updated = false
         for (idx in needed) {
-            if (!planeBitmaps.containsKey(idx)) {
+            if (planeLruCache.get(idx) == null) {
                 val bmp = withContext(Dispatchers.IO) {
                     SessionStore.decodeOrientedBitmap(
                         rec.planeFile(idx),
@@ -206,10 +220,12 @@ fun SessionViewerScreen(
                     )
                 }
                 if (bmp != null) {
-                    planeBitmaps[idx] = bmp
+                    planeLruCache.put(idx, bmp)
+                    updated = true
                 }
             }
         }
+        if (updated) cacheTick++
     }
 
     // Load strip thumbnails lazily
@@ -229,34 +245,41 @@ fun SessionViewerScreen(
         }
     }
 
-    // Recycle session bitmaps when switching sessions
+    // Recycle session bitmaps on session switch / dispose
     DisposableEffect(activeRecord?.sessionDir?.absolutePath) {
         onDispose {
             mergedBitmap?.recycle()
             mergedBitmap = null
             focusMapBitmap?.recycle()
             focusMapBitmap = null
-            planeBitmaps.values.forEach { it.recycle() }
-            planeBitmaps.clear()
+            val snapshot = planeLruCache.snapshot()
+            planeLruCache.evictAll()
+            snapshot.values.forEach { if (!it.isRecycled) it.recycle() }
         }
     }
 
-    // Recycle strip thumbnails when leaving viewer
     DisposableEffect(Unit) {
         onDispose {
-            stripThumbs.values.forEach { it.recycle() }
+            stripThumbs.values.forEach { if (!it.isRecycled) it.recycle() }
             stripThumbs.clear()
         }
     }
 
     if (showDeleteConfirm && activeRecord != null) {
+        val reclaimLabel = SessionStore.formatSizeMb(activeRecord.sizeBytes)
         AlertDialog(
             onDismissRequest = { showDeleteConfirm = false },
             containerColor = StackSurface,
-            title = { Text("Delete Session?", color = StackTextPrimary) },
+            title = { Text("Delete Session ($reclaimLabel)?", color = StackTextPrimary) },
             text = {
                 Text(
-                    "Deletes merged photo, aligned focus planes, and any saved RAW DNGs inside this app session.",
+                    buildString {
+                        append("Deletes merged photo, aligned focus planes")
+                        if (activeRecord.rawCount > 0) {
+                            append(", and ${activeRecord.rawCount} full-resolution RAW DNGs")
+                        }
+                        append(". Reclaims ~$reclaimLabel of storage.")
+                    },
                     color = StackTextSecondary
                 )
             },
@@ -268,7 +291,7 @@ fun SessionViewerScreen(
                     },
                     colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFDC2626))
                 ) {
-                    Text("Delete", color = Color.White)
+                    Text("Delete & Free $reclaimLabel", color = Color.White)
                 }
             },
             dismissButton = {
@@ -289,7 +312,7 @@ fun SessionViewerScreen(
                 .background(StackObsidian)
                 .padding(innerPadding)
         ) {
-            // Top bar
+            // Top bar with disk-size badge
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -314,21 +337,12 @@ fun SessionViewerScreen(
                     )
                     if (activeRecord != null) {
                         Row(
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            if (activeRecord.metadata.hasRaw) {
-                                MiniBadge("RAW", MaterialTheme.colorScheme.primary)
-                            }
+                            MiniBadge(activeRecord.badgeLabel, Color(0xFF94A3B8))
                             if (activeRecord.metadata.hasHdr) {
                                 MiniBadge("HDR", MaterialTheme.colorScheme.secondary)
-                            }
-                            if (activeRecord.metadata.frameCount > 0) {
-                                Text(
-                                    text = "${activeRecord.metadata.frameCount} planes",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = StackTextSecondary
-                                )
                             }
                         }
                     }
@@ -386,8 +400,9 @@ fun SessionViewerScreen(
                         .coerceIn(0, max(0, activeRecord.metadata.frameCount - 1))
                     val idxB = min(idxA + 1, max(0, activeRecord.metadata.frameCount - 1))
                     val frac = (animatedPlanePos - idxA).coerceIn(0f, 1f)
-                    val bmpA = planeBitmaps[idxA]
-                    val bmpB = planeBitmaps[idxB]
+                    // Read cacheTick so recomposition picks up newly cached planes
+                    val bmpA = remember(cacheTick, idxA) { planeLruCache.get(idxA) }
+                    val bmpB = remember(cacheTick, idxB) { planeLruCache.get(idxB) }
 
                     Box(
                         modifier = Modifier
@@ -417,7 +432,6 @@ fun SessionViewerScreen(
                                     onTap = { tapOffset ->
                                         val fmap = focusMapBitmap
                                         if (canRefocus && fmap != null && size.width > 0 && size.height > 0) {
-                                            // Map tap screen coords back to unzoomed normalized [0..1]
                                             val cx = size.width / 2f
                                             val cy = size.height / 2f
                                             val unzoomedX = (tapOffset.x - cx - panOffset.x) / zoomScale + cx
@@ -425,7 +439,6 @@ fun SessionViewerScreen(
                                             val nx = (unzoomedX / size.width).coerceIn(0f, 1f)
                                             val ny = (unzoomedY / size.height).coerceIn(0f, 1f)
 
-                                            // Map portrait normalized coordinates back to raw focus_map orientation
                                             val (mapNx, mapNy) = unrotateNormalized(
                                                 nx, ny, activeRecord.metadata.rotationDegrees
                                             )
@@ -454,14 +467,14 @@ fun SessionViewerScreen(
                                 },
                             contentAlignment = Alignment.Center
                         ) {
-                            if (isRefocusMode && canRefocus && bmpA != null) {
+                            if (isRefocusMode && canRefocus && bmpA != null && !bmpA.isRecycled) {
                                 Image(
                                     bitmap = bmpA.asImageBitmap(),
                                     contentDescription = "Refocused plane $idxA",
                                     contentScale = ContentScale.Fit,
                                     modifier = Modifier.fillMaxSize()
                                 )
-                                if (bmpB != null && idxB != idxA && frac > 0.01f) {
+                                if (bmpB != null && !bmpB.isRecycled && idxB != idxA && frac > 0.01f) {
                                     Image(
                                         bitmap = bmpB.asImageBitmap(),
                                         contentDescription = "Refocused plane $idxB",
@@ -471,7 +484,7 @@ fun SessionViewerScreen(
                                             .alpha(frac)
                                     )
                                 }
-                            } else if (mergedBitmap != null) {
+                            } else if (mergedBitmap != null && !mergedBitmap!!.isRecycled) {
                                 Image(
                                     bitmap = mergedBitmap!!.asImageBitmap(),
                                     contentDescription = "All-in-focus stacked image",
@@ -520,9 +533,9 @@ fun SessionViewerScreen(
                 }
             }
 
-            Spacer(modifier = Modifier.height(10.dp))
+            Spacer(modifier = Modifier.height(8.dp))
 
-            // Mode toggle & Refocus controls
+            // Controls + expandable RAW Info row
             if (activeRecord != null) {
                 Surface(
                     shape = RoundedCornerShape(16.dp),
@@ -533,7 +546,7 @@ fun SessionViewerScreen(
                 ) {
                     Column(
                         modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -620,13 +633,67 @@ fun SessionViewerScreen(
                                 }
                             }
                         }
+
+                        // Expandable RAW Info row
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable { showRawInfo = !showRawInfo }
+                                .padding(vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text(
+                                text = "RAW Info • ${activeRecord.badgeLabel}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = StackTextSecondary
+                            )
+                            Icon(
+                                imageVector = if (showRawInfo) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                                contentDescription = "Toggle RAW Info",
+                                tint = StackTextSecondary,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                        AnimatedVisibility(visible = showRawInfo) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(StackSurfaceVariant)
+                                    .padding(10.dp),
+                                verticalArrangement = Arrangement.spacedBy(3.dp)
+                            ) {
+                                Text(
+                                    text = "DNGs: ${activeRecord.rawCount} files" +
+                                        if (activeRecord.perRawFrameBytes > 0L) {
+                                            " (~${SessionStore.formatSizeMb(activeRecord.perRawFrameBytes)} / frame)"
+                                        } else {
+                                            ""
+                                        },
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = StackTextPrimary
+                                )
+                                Text(
+                                    text = "Session size: ${SessionStore.formatSizeMb(activeRecord.sizeBytes)} • All sessions: ${SessionStore.formatSizeMb(totalSessionsSizeBytes)}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = StackTextSecondary
+                                )
+                                Text(
+                                    text = "Path: ${activeRecord.sessionDir.absolutePath}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = StackTextSecondary
+                                )
+                            }
+                        }
                     }
                 }
             }
 
-            Spacer(modifier = Modifier.height(8.dp))
+            Spacer(modifier = Modifier.height(6.dp))
 
-            // Horizontal session strip + System Gallery button
+            // Horizontal session strip with disk size badges + System Gallery button
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -642,7 +709,7 @@ fun SessionViewerScreen(
                         val thumb = stripThumbs[rec.sessionDir.absolutePath]
                         Box(
                             modifier = Modifier
-                                .size(54.dp)
+                                .size(64.dp)
                                 .clip(RoundedCornerShape(10.dp))
                                 .background(StackSurfaceVariant)
                                 .border(
@@ -653,12 +720,30 @@ fun SessionViewerScreen(
                                 .clickable { onSelectSession(idx) },
                             contentAlignment = Alignment.Center
                         ) {
-                            if (thumb != null) {
+                            if (thumb != null && !thumb.isRecycled) {
                                 Image(
                                     bitmap = thumb.asImageBitmap(),
                                     contentDescription = rec.metadata.timestamp,
                                     contentScale = ContentScale.Crop,
                                     modifier = Modifier.fillMaxSize()
+                                )
+                            }
+                            Surface(
+                                color = Color(0xCC0A0B0E),
+                                modifier = Modifier
+                                    .align(Alignment.BottomCenter)
+                                    .fillMaxWidth()
+                            ) {
+                                Text(
+                                    text = if (rec.rawCount > 0) {
+                                        "${SessionStore.formatSizeMb(rec.sizeBytes)}•${rec.rawCount}R"
+                                    } else {
+                                        SessionStore.formatSizeMb(rec.sizeBytes)
+                                    },
+                                    color = Color.White,
+                                    fontSize = 8.sp,
+                                    maxLines = 1,
+                                    modifier = Modifier.padding(horizontal = 3.dp, vertical = 1.dp)
                                 )
                             }
                         }

@@ -7,6 +7,7 @@ import android.graphics.Canvas
 import android.graphics.Matrix
 import android.graphics.Paint
 import android.net.Uri
+import android.os.StatFs
 import android.util.Log
 import org.json.JSONArray
 import org.json.JSONObject
@@ -26,7 +27,9 @@ data class SessionMetadata(
     val hasHdr: Boolean,
     val mergedUri: String?,
     val rotationDegrees: Int = 90,
-    val rawFileNames: List<String> = emptyList()
+    val totalSizeBytes: Long = 0L,
+    val rawFileNames: List<String> = emptyList(),
+    val rawPaths: List<String> = emptyList()
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
         put("timestamp", timestamp)
@@ -36,10 +39,14 @@ data class SessionMetadata(
         put("diopters", JSONArray().apply { diopters.forEach { put(it.toDouble()) } })
         put("has_raw", hasRaw)
         put("has_hdr", hasHdr)
+        put("total_size_bytes", totalSizeBytes)
         mergedUri?.let { put("merged_uri", it) }
         put("rotation_degrees", rotationDegrees)
         if (rawFileNames.isNotEmpty()) {
             put("raw_files", JSONArray().apply { rawFileNames.forEach(::put) })
+        }
+        if (rawPaths.isNotEmpty()) {
+            put("raw_paths", JSONArray().apply { rawPaths.forEach(::put) })
         }
     }
 
@@ -61,6 +68,14 @@ data class SessionMetadata(
                     }
                 }
             }
+            val rawPathsArr = json.optJSONArray("raw_paths")
+            val rawPaths = buildList {
+                if (rawPathsArr != null) {
+                    for (i in 0 until rawPathsArr.length()) {
+                        add(rawPathsArr.optString(i))
+                    }
+                }
+            }
             return SessionMetadata(
                 timestamp = json.optString("timestamp", ""),
                 frameCount = json.optInt("frame_count", diopters.size),
@@ -75,7 +90,9 @@ data class SessionMetadata(
                     null
                 },
                 rotationDegrees = json.optInt("rotation_degrees", 90),
-                rawFileNames = rawFiles
+                totalSizeBytes = json.optLong("total_size_bytes", 0L),
+                rawFileNames = rawFiles,
+                rawPaths = rawPaths
             )
         }
     }
@@ -90,15 +107,39 @@ data class SessionRecord(
     val rawDir: File get() = File(sessionDir, SessionStore.RAW_DIR)
     val focusMapFile: File get() = File(sessionDir, SessionStore.FOCUS_MAP_FILE)
 
+    val sizeBytes: Long
+        get() = if (metadata.totalSizeBytes > 0L) {
+            metadata.totalSizeBytes
+        } else {
+            SessionStore.computeFolderSizeBytes(sessionDir)
+        }
+
+    val rawCount: Int
+        get() = max(metadata.rawPaths.size, metadata.rawFileNames.size)
+
+    val perRawFrameBytes: Long
+        get() {
+            val files = rawDir.listFiles()?.filter { it.extension.equals("dng", ignoreCase = true) }.orEmpty()
+            return if (files.isEmpty()) 0L else files.sumOf { it.length() } / files.size
+        }
+
+    val badgeLabel: String
+        get() {
+            val mb = SessionStore.formatSizeMb(sizeBytes)
+            return if (metadata.hasRaw && rawCount > 0) "$mb • $rawCount RAW" else mb
+        }
+
     fun planeFile(index: Int): File =
         File(planesDir, String.format(Locale.US, "plane_%02d.jpg", index))
 }
 
 /**
- * Manages refocusable StackCam session bundles stored under `filesDir/sessions/<timestamp>/`:
+ * Manages full-RAW refocusable StackCam session bundles stored under
+ * `getExternalFilesDir(null)/sessions/<timestamp>/` (with automatic fallback to
+ * `filesDir/sessions/<timestamp>/`):
  * - `merged.jpg`
- * - `planes/plane_00.jpg .. plane_{N-1}.jpg` (aligned focus planes)
- * - `raw/raw_00.dng .. raw_{N-1}.dng` (when RAW is enabled)
+ * - `planes/plane_00.jpg .. plane_{N-1}.jpg` (aligned preview planes, JPEG q92)
+ * - `raw/raw_00.dng .. raw_{N-1}.dng` (streamed straight to disk when RAW is enabled)
  * - `focus_map.png` (8-bit best-plane index map)
  * - `meta.json`
  */
@@ -111,13 +152,87 @@ object SessionStore {
     const val FOCUS_MAP_FILE = "focus_map.png"
     const val META_FILE = "meta.json"
 
-    fun sessionsRoot(context: Context): File = File(context.filesDir, SESSIONS_ROOT)
+    // 1.5 GB preflight safety threshold for full-RAW multi-frame bursts
+    const val MIN_RAW_FREE_BYTES: Long = 1_536L * 1024L * 1024L
+
+    fun sessionsRoot(context: Context): File {
+        val extBase = context.getExternalFilesDir(null)
+        return if (extBase != null) {
+            File(extBase, SESSIONS_ROOT)
+        } else {
+            File(context.filesDir, SESSIONS_ROOT)
+        }
+    }
+
+    private fun allPossibleRoots(context: Context): List<File> {
+        val roots = mutableListOf<File>()
+        context.getExternalFilesDir(null)?.let { roots.add(File(it, SESSIONS_ROOT)) }
+        val internal = File(context.filesDir, SESSIONS_ROOT)
+        if (roots.none { it.absolutePath == internal.absolutePath }) {
+            roots.add(internal)
+        }
+        return roots
+    }
 
     fun createSessionDir(context: Context, timestamp: String): File {
         val dir = File(sessionsRoot(context), timestamp)
         File(dir, PLANES_DIR).mkdirs()
         File(dir, RAW_DIR).mkdirs()
         return dir
+    }
+
+    /**
+     * Checks available storage bytes at the session root using [StatFs].
+     */
+    fun getAvailableStorageBytes(context: Context): Long {
+        return try {
+            var probe: File? = sessionsRoot(context)
+            while (probe != null && !probe.exists()) {
+                probe = probe.parentFile
+            }
+            val target = probe ?: context.filesDir
+            val stat = StatFs(target.absolutePath)
+            stat.availableBytes
+        } catch (e: Exception) {
+            Log.w(TAG, "StatFs storage check failed", e)
+            Long.MAX_VALUE
+        }
+    }
+
+    fun formatSizeMb(bytes: Long): String {
+        val mb = bytes / (1024.0 * 1024.0)
+        return if (mb >= 100.0) {
+            String.format(Locale.US, "%.0f MB", mb)
+        } else {
+            String.format(Locale.US, "%.1f MB", mb)
+        }
+    }
+
+    fun computeFolderSizeBytes(dir: File): Long {
+        if (!dir.exists()) return 0L
+        return dir.walkTopDown().filter { it.isFile }.sumOf { it.length() }
+    }
+
+    fun getTotalSessionsSizeBytes(context: Context): Long {
+        return allPossibleRoots(context).sumOf { computeFolderSizeBytes(it) }
+    }
+
+    /**
+     * Moves a file atomically via rename (avoiding temporary 2x disk spike on 300–400 MB RAW bursts),
+     * falling back to stream copy + delete only if source and destination span different filesystems.
+     */
+    fun moveFileAtomicOrRename(src: File, dst: File): Boolean {
+        if (!src.exists()) return false
+        dst.parentFile?.mkdirs()
+        if (src.renameTo(dst)) return true
+        return try {
+            src.copyTo(dst, overwrite = true)
+            src.delete()
+            true
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed moving ${src.absolutePath} -> ${dst.absolutePath}", e)
+            false
+        }
     }
 
     fun saveMetadata(sessionDir: File, metadata: SessionMetadata): File? {
@@ -144,16 +259,18 @@ object SessionStore {
     }
 
     fun listSessions(context: Context): List<SessionRecord> {
-        val root = sessionsRoot(context)
-        if (!root.exists()) return emptyList()
-        return root.listFiles()
-            ?.filter { it.isDirectory && File(it, MERGED_FILE).exists() }
-            ?.mapNotNull { dir ->
-                val meta = loadMetadata(dir) ?: return@mapNotNull null
-                SessionRecord(dir, meta)
+        return allPossibleRoots(context)
+            .flatMap { root ->
+                if (!root.exists()) emptyList()
+                else root.listFiles()
+                    ?.filter { it.isDirectory && File(it, MERGED_FILE).exists() }
+                    ?.mapNotNull { dir ->
+                        val meta = loadMetadata(dir) ?: return@mapNotNull null
+                        SessionRecord(dir, meta)
+                    }
+                    .orEmpty()
             }
-            ?.sortedByDescending { it.metadata.timestamp }
-            .orEmpty()
+            .sortedByDescending { it.metadata.timestamp }
     }
 
     fun deleteSession(sessionDir: File): Boolean {
@@ -166,9 +283,19 @@ object SessionStore {
     }
 
     /**
-     * Decodes a JPEG plane (optionally downsampled so max edge <= [maxEdge]) and rotates
-     * it upright using [rotationDegrees]. Pass `maxEdge <= 0` for full native resolution.
+     * Deletes a session by its timestamp/folder ID (including raw DNG files) and returns reclaimed bytes.
      */
+    fun deleteSession(context: Context, sessionId: String): Long {
+        for (root in allPossibleRoots(context)) {
+            val target = File(root, sessionId)
+            if (target.exists() && target.isDirectory) {
+                val bytes = computeFolderSizeBytes(target)
+                return if (deleteSession(target)) bytes else 0L
+            }
+        }
+        return 0L
+    }
+
     fun decodeOrientedBitmap(
         file: File,
         rotationDegrees: Int,
@@ -204,10 +331,6 @@ object SessionStore {
         }
     }
 
-    /**
-     * Decodes `merged.jpg` directly (already EXIF-tagged) without double-rotating if EXIF is applied,
-     * falling back to [rotationDegrees] when reading raw OpenCV output files.
-     */
     fun decodeMergedBitmap(file: File, fallbackRotation: Int, maxEdge: Int): Bitmap? {
         if (!file.exists()) return null
         val exifRot = runCatching {
@@ -226,11 +349,6 @@ object SessionStore {
         return decodeOrientedBitmap(file, exifRot, maxEdge)
     }
 
-    /**
-     * Blends adjacent full-resolution aligned planes at fractional index [planePosition]
-     * (0f..frameCount-1) and exports a new JPEG copy (`STACK_REFOCUS_*.jpg`) to `Pictures/StackCam`
-     * without modifying the session bundle or its RAW DNG files.
-     */
     fun exportRefocusedCopy(
         context: Context,
         record: SessionRecord,
@@ -285,9 +403,6 @@ object SessionStore {
         }
     }
 
-    /**
-     * Exports a copy of `merged.jpg` into `Pictures/StackCam`.
-     */
     fun exportMergedCopy(context: Context, record: SessionRecord): Uri? {
         if (!record.mergedFile.exists()) return null
         val tempCopy = File(context.cacheDir, "merged_export_tmp.jpg")

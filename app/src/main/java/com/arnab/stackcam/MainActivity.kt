@@ -66,6 +66,7 @@ class MainActivity : ComponentActivity() {
                     SessionViewerScreen(
                         sessions = uiState.sessions,
                         selectedIndex = uiState.selectedSessionIndex,
+                        totalSessionsSizeBytes = uiState.totalSessionsSizeBytes,
                         processingState = uiState.processingState,
                         onSelectSession = viewModel::selectSession,
                         onBack = viewModel::closeSessionViewer,
@@ -111,6 +112,10 @@ class MainActivity : ComponentActivity() {
                         onHdrEnabledChange = viewModel::setHdrEnabled,
                         onEvStepChange = viewModel::setEvStep,
                         onShutterPressed = { viewModel.triggerCaptureAndStack(cameraManager) },
+                        onConfirmLowStorageCapture = {
+                            viewModel.triggerCaptureAndStack(cameraManager, bypassStorageCheck = true)
+                        },
+                        onDismissLowStorageWarning = viewModel::dismissLowStorageWarning,
                         onOpenSessionViewer = viewModel::openSessionViewer,
                         onTapToFocus = { x, y -> cameraManager.focusAtPoint(x, y) },
                         onTransientConsumed = viewModel::clearTransientState

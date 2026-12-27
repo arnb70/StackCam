@@ -29,7 +29,7 @@ import kotlin.math.max
 
 sealed interface ProcessingState {
     data object Idle : ProcessingState
-    data class Capturing(val current: Int, val total: Int) : ProcessingState
+    data class Capturing(val current: Int, val total: Int, val isRaw: Boolean = false) : ProcessingState
     data class Merging(val label: String) : ProcessingState
     data class Saved(
         val uri: Uri,
@@ -60,8 +60,10 @@ data class StackUiState(
     val useDarkFrameSubtraction: Boolean = false,
     val imuSensorStatus: String = "Unavailable",
     val showCalibrationDialog: Boolean = false,
+    val lowStorageWarningMessage: String? = null,
     val showSessionViewer: Boolean = false,
     val sessions: List<SessionRecord> = emptyList(),
+    val totalSessionsSizeBytes: Long = 0L,
     val selectedSessionIndex: Int = 0,
     val processingState: ProcessingState = ProcessingState.Idle,
     val lastThumbnail: Bitmap? = null,
@@ -101,6 +103,7 @@ class StackCamViewModel(application: Application) : AndroidViewModel(application
     fun refreshSessions() {
         viewModelScope.launch(Dispatchers.IO) {
             val loaded = SessionStore.listSessions(getApplication())
+            val totalBytes = SessionStore.getTotalSessionsSizeBytes(getApplication())
             val latestThumb = loaded.firstOrNull()?.let { record ->
                 SessionStore.decodeMergedBitmap(
                     record.mergedFile,
@@ -112,6 +115,7 @@ class StackCamViewModel(application: Application) : AndroidViewModel(application
             _uiState.update { state ->
                 state.copy(
                     sessions = loaded,
+                    totalSessionsSizeBytes = totalBytes,
                     selectedSessionIndex = state.selectedSessionIndex.coerceIn(
                         0,
                         (loaded.size - 1).coerceAtLeast(0)
@@ -141,22 +145,24 @@ class StackCamViewModel(application: Application) : AndroidViewModel(application
 
     fun deleteSession(record: SessionRecord) {
         viewModelScope.launch(Dispatchers.IO) {
-            val deleted = SessionStore.deleteSession(record.sessionDir)
+            val reclaimed = SessionStore.deleteSession(getApplication(), record.sessionDir.name)
             val remaining = SessionStore.listSessions(getApplication())
+            val totalBytes = SessionStore.getTotalSessionsSizeBytes(getApplication())
             val newThumb = remaining.firstOrNull()?.let {
                 SessionStore.decodeMergedBitmap(it.mergedFile, it.metadata.rotationDegrees, THUMBNAIL_MAX_WIDTH)
             }
             _uiState.update { state ->
                 state.copy(
                     sessions = remaining,
+                    totalSessionsSizeBytes = totalBytes,
                     selectedSessionIndex = state.selectedSessionIndex.coerceIn(
                         0,
                         (remaining.size - 1).coerceAtLeast(0)
                     ),
                     lastThumbnail = newThumb,
                     showSessionViewer = if (remaining.isEmpty()) false else state.showSessionViewer,
-                    processingState = if (deleted) {
-                        ProcessingState.Info("Session deleted")
+                    processingState = if (reclaimed > 0L) {
+                        ProcessingState.Info("Deleted session — reclaimed ${SessionStore.formatSizeMb(reclaimed)}")
                     } else {
                         ProcessingState.Error("Failed deleting session")
                     }
@@ -380,14 +386,38 @@ class StackCamViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
+    fun dismissLowStorageWarning() {
+        _uiState.update { it.copy(lowStorageWarningMessage = null) }
+    }
+
     /**
-     * Unified Stack capture & merge pipeline with refocusable session bundle persistence.
+     * Unified Stack capture & merge pipeline with full-RAW session bundle persistence
+     * and StatFs free-space preflight check (< 1.5 GB warns before starting a RAW burst).
      */
-    fun triggerCaptureAndStack(cameraManager: Camera2BracketingManager) {
+    fun triggerCaptureAndStack(
+        cameraManager: Camera2BracketingManager,
+        bypassStorageCheck: Boolean = false
+    ) {
         val snapshot = _uiState.value
         if (snapshot.isBusy) return
 
         val appContext = getApplication<Application>()
+        val rawActive = snapshot.isRawEnabled && snapshot.supportsRaw
+
+        if (rawActive && !bypassStorageCheck) {
+            val available = SessionStore.getAvailableStorageBytes(appContext)
+            if (available < SessionStore.MIN_RAW_FREE_BYTES) {
+                val freeStr = SessionStore.formatSizeMb(available)
+                _uiState.update {
+                    it.copy(
+                        lowStorageWarningMessage =
+                            "Only $freeStr free. A ${snapshot.focusFrameCount}-frame full-RAW burst can use ~300–450 MB. Continue anyway?"
+                    )
+                }
+                return
+            }
+        }
+
         val isPureHdr = snapshot.isHdrEnabled && !snapshot.hasFocusRange
         val isHybrid = snapshot.isHdrEnabled && snapshot.hasFocusRange
         val targetTotal = when {
@@ -395,7 +425,12 @@ class StackCamViewModel(application: Application) : AndroidViewModel(application
             isHybrid -> snapshot.focusFrameCount + 2
             else -> snapshot.focusFrameCount
         }
-        _uiState.update { it.copy(processingState = ProcessingState.Capturing(0, targetTotal)) }
+        _uiState.update {
+            it.copy(
+                lowStorageWarningMessage = null,
+                processingState = ProcessingState.Capturing(0, targetTotal, isRaw = rawActive)
+            )
+        }
 
         viewModelScope.launch {
             val sessionTimestamp = GallerySaver.createSessionTimestamp()
@@ -432,10 +467,10 @@ class StackCamViewModel(application: Application) : AndroidViewModel(application
                         isRawEnabled = snapshot.isRawEnabled,
                         hdrEvStep = if (isHybrid) snapshot.evStep else null,
                         sessionTimestampOverride = sessionTimestamp,
-                        sessionRawDir = if (snapshot.isRawEnabled) sessionRawDir else null
+                        sessionRawDir = if (rawActive) sessionRawDir else null
                     ) { current, total ->
                         _uiState.update {
-                            it.copy(processingState = ProcessingState.Capturing(current, total))
+                            it.copy(processingState = ProcessingState.Capturing(current, total, isRaw = rawActive))
                         }
                     }
                 }
@@ -589,25 +624,31 @@ class StackCamViewModel(application: Application) : AndroidViewModel(application
                     return@launch
                 }
 
-                // Persist merged.jpg + meta.json inside filesDir/sessions/<timestamp>/
+                // Persist merged.jpg (atomic rename/move) + meta.json inside sessions/<timestamp>/
                 withContext(Dispatchers.IO) {
-                    mergedFile.copyTo(sessionMergedFile, overwrite = true)
+                    SessionStore.moveFileAtomicOrRename(mergedFile, sessionMergedFile)
                     val diopters = if (isPureHdr) {
                         emptyList()
                     } else {
                         captureResult.sensorBundle.frames.map { it.focusDistanceDiopter }
                     }
+                    val fullRawPaths = captureResult.sessionRawFiles.map { name ->
+                        File(sessionRawDir, name).absolutePath
+                    }
+                    val sizeBytes = SessionStore.computeFolderSizeBytes(sessionDir)
                     val meta = SessionMetadata(
                         timestamp = sessionTimestamp,
                         frameCount = diopters.size,
                         nearDiopter = snapshot.nearDiopter,
                         farDiopter = snapshot.farDiopter,
                         diopters = diopters,
-                        hasRaw = captureResult.sessionRawFiles.isNotEmpty(),
+                        hasRaw = fullRawPaths.isNotEmpty(),
                         hasHdr = isPureHdr || (isHybrid && prefix == "STACK_HYBRID"),
                         mergedUri = savedUri.toString(),
                         rotationDegrees = cameraManager.sensorOrientation,
-                        rawFileNames = captureResult.sessionRawFiles
+                        totalSizeBytes = sizeBytes,
+                        rawFileNames = captureResult.sessionRawFiles,
+                        rawPaths = fullRawPaths
                     )
                     SessionStore.saveMetadata(sessionDir, meta)
                     sessionCommitted = true
@@ -624,6 +665,9 @@ class StackCamViewModel(application: Application) : AndroidViewModel(application
                 val refreshedSessions = withContext(Dispatchers.IO) {
                     SessionStore.listSessions(appContext)
                 }
+                val totalSessionsBytes = withContext(Dispatchers.IO) {
+                    SessionStore.getTotalSessionsSizeBytes(appContext)
+                }
 
                 val savedMsg = if (snapshot.isRawEnabled && snapshot.supportsRaw) {
                     "Saved session + RAW DNGs & Pictures/StackCam"
@@ -631,10 +675,11 @@ class StackCamViewModel(application: Application) : AndroidViewModel(application
                     "Saved to Pictures/StackCam"
                 }
 
-                Log.i(TAG, "Stack pipeline complete ($prefix): $savedUri | session=${sessionDir.name}")
+                Log.i(TAG, "Stack pipeline complete ($prefix): $savedUri | session=${sessionDir.absolutePath}")
                 _uiState.update {
                     it.copy(
                         sessions = refreshedSessions,
+                        totalSessionsSizeBytes = totalSessionsBytes,
                         selectedSessionIndex = 0,
                         processingState = ProcessingState.Saved(savedUri, thumbnail, savedMsg),
                         lastThumbnail = thumbnail ?: it.lastThumbnail,

@@ -33,13 +33,11 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.itemsIndexed
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Info
-import androidx.compose.material.icons.rounded.PhotoLibrary
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -48,12 +46,10 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
@@ -71,6 +67,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
@@ -81,7 +78,6 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
@@ -89,17 +85,14 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
-import androidx.compose.ui.window.DialogWindowProvider
 import androidx.core.content.FileProvider
 import com.arnab.stackcam.ProcessingState
 import com.arnab.stackcam.storage.SessionRecord
 import com.arnab.stackcam.storage.SessionStore
 import com.arnab.stackcam.ui.theme.LocalStackColors
-import com.arnab.stackcam.ui.theme.applyOriginOsWindowBlur
-import com.arnab.stackcam.ui.theme.liquidGlass
+import com.arnab.stackcam.ui.theme.TactileCircleButton
+import com.arnab.stackcam.ui.theme.TactilePillButton
 import com.arnab.stackcam.util.DeviceTier
-import dev.chrisbanes.haze.HazeState
-import dev.chrisbanes.haze.haze
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -135,7 +128,7 @@ private fun formatReadableDate(timestamp: String): String {
 private fun diopterToDistLabel(diopter: Float): String {
     if (diopter < 0.1f) return "∞"
     val cm = (100f / diopter).roundToInt()
-    return if (cm >= 100) String.format(Locale.US, "%.2fm", cm / 100f) else "${cm}cm"
+    return if (cm >= 100) String.format(Locale.US, "%.1f m", cm / 100f) else "$cm cm"
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -158,7 +151,6 @@ fun SessionViewerScreen(
     val c = LocalStackColors.current
     val context = LocalContext.current
     val snackbarHostState = remember { SnackbarHostState() }
-    val viewerHazeState = remember { HazeState() }
     val activeRecord = sessions.getOrNull(selectedIndex.coerceIn(0, max(0, sessions.lastIndex)))
     val previewMaxEdge = deviceTier.viewerPreviewMaxEdge
     val cacheCapacity = remember(activeRecord?.sessionDir?.name, deviceTier) {
@@ -310,21 +302,21 @@ fun SessionViewerScreen(
         }
     }
 
-    // Delete confirm dialog styled in Liquid Glass + OriginOS blur
+    // Delete confirm dialog (solid surfaceCard)
     if (showDeleteConfirm && activeRecord != null) {
         val reclaimLabel = SessionStore.formatSizeMb(activeRecord.sizeBytes)
         Dialog(onDismissRequest = { showDeleteConfirm = false }, properties = DialogProperties(usePlatformDefaultWidth = false)) {
-            val win = (LocalView.current.parent as? DialogWindowProvider)?.window
-            LaunchedEffect(win) { applyOriginOsWindowBlur(win) }
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = 18.dp)
-                    .liquidGlass(RoundedCornerShape(28.dp))
+                    .clip(RoundedCornerShape(22.dp))
+                    .background(c.surfaceCard)
+                    .border(1.dp, c.surfaceBorder, RoundedCornerShape(22.dp))
                     .padding(20.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-                Text("Delete Session ($reclaimLabel)?", style = MaterialTheme.typography.titleMedium, color = c.textPrimary)
+                Text("Delete Session ($reclaimLabel)?", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold, color = c.textPrimary)
                 Text(
                     buildString {
                         append("Deletes merged photo, aligned focus planes")
@@ -347,43 +339,49 @@ fun SessionViewerScreen(
                         colors = ButtonDefaults.buttonColors(containerColor = c.danger, contentColor = Color.White),
                         shape = RoundedCornerShape(50)
                     ) {
-                        Text("Delete & Free $reclaimLabel")
+                        Text("Delete & Free $reclaimLabel", fontWeight = FontWeight.SemiBold)
                     }
                 }
             }
         }
     }
 
-    // OriginOS Native-Blur Info Bottom Sheet
+    // Solid Info Bottom Sheet
     if (showInfoSheet && activeRecord != null) {
         val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
         ModalBottomSheet(
             onDismissRequest = { showInfoSheet = false },
             sheetState = sheetState,
-            containerColor = Color.Transparent,
-            dragHandle = null
+            containerColor = c.surfaceCard,
+            contentColor = c.textPrimary
         ) {
-            val win = (LocalView.current.parent as? DialogWindowProvider)?.window
-            LaunchedEffect(win) { applyOriginOsWindowBlur(win) }
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 12.dp, vertical = 8.dp)
                     .navigationBarsPadding()
-                    .liquidGlass(RoundedCornerShape(28.dp))
-                    .padding(18.dp),
+                    .padding(horizontal = 18.dp, vertical = 10.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 Text("Session Info", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold, color = c.textPrimary)
-                InfoRow("Captured", formatReadableDate(activeRecord.metadata.timestamp))
-                activeRecord.metadata.lensSummary?.let { InfoRow("Lens", it) }
-                activeRecord.metadata.resolutionSummary?.let { InfoRow("Resolution", it) }
-                activeRecord.metadata.timingSummary?.let { InfoRow("Timings", it) }
-                InfoRow(
-                    "RAW DNGs",
-                    if (activeRecord.rawCount > 0) "${activeRecord.rawCount} files (~${SessionStore.formatSizeMb(activeRecord.perRawFrameBytes)}/ea)" else "None"
-                )
-                InfoRow("Session / Total", "${SessionStore.formatSizeMb(activeRecord.sizeBytes)} / ${SessionStore.formatSizeMb(totalSessionsSizeBytes)}")
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(c.surfaceInner)
+                        .border(1.dp, c.surfaceBorder, RoundedCornerShape(14.dp))
+                        .padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    InfoRow("Captured", formatReadableDate(activeRecord.metadata.timestamp))
+                    activeRecord.metadata.lensSummary?.let { InfoRow("Lens", it) }
+                    activeRecord.metadata.resolutionSummary?.let { InfoRow("Resolution", it) }
+                    activeRecord.metadata.timingSummary?.let { InfoRow("Timings", it) }
+                    InfoRow(
+                        "RAW DNGs",
+                        if (activeRecord.rawCount > 0) "${activeRecord.rawCount} files (~${SessionStore.formatSizeMb(activeRecord.perRawFrameBytes)}/ea)" else "None"
+                    )
+                    InfoRow("Session / Total", "${SessionStore.formatSizeMb(activeRecord.sizeBytes)} / ${SessionStore.formatSizeMb(totalSessionsSizeBytes)}")
+                }
                 Text(
                     text = activeRecord.sessionDir.absolutePath,
                     style = MaterialTheme.typography.labelSmall,
@@ -391,280 +389,285 @@ fun SessionViewerScreen(
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis
                 )
-                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                    TextButton(onClick = { onExportMergedCopy(activeRecord) }) {
-                        Text("Save Copy", color = c.textPrimary)
-                    }
-                    TextButton(onClick = { showInfoSheet = false }) {
-                        Text("Close", color = c.accent, fontWeight = FontWeight.Bold)
-                    }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End)
+                ) {
+                    TactilePillButton(
+                        text = "Save Copy",
+                        isActive = false,
+                        height = 32.dp,
+                        onClick = { onExportMergedCopy(activeRecord) }
+                    )
+                    TactilePillButton(
+                        text = "Close",
+                        isActive = true,
+                        height = 32.dp,
+                        onClick = { showInfoSheet = false }
+                    )
                 }
             }
         }
     }
 
+    // STRICT VERTICAL COLUMN — SOLID FLAT + TACTILE 3D
     Box(
         modifier = Modifier
             .fillMaxSize()
             .background(c.obsidianBg)
     ) {
-        // FULL-BLEED PHOTO CANVAS (Haze source)
         val idxA = floor(animatedPlanePos).toInt().coerceIn(0, max(0, (activeRecord?.metadata?.frameCount ?: 1) - 1))
         val idxB = min(idxA + 1, max(0, (activeRecord?.metadata?.frameCount ?: 1) - 1))
         val frac = (animatedPlanePos - idxA).coerceIn(0f, 1f)
         val bmpA = remember(cacheTick, idxA) { planeLruCache.get(idxA) }
         val bmpB = remember(cacheTick, idxB) { planeLruCache.get(idxB) }
 
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .haze(state = viewerHazeState)
-                .pointerInput(activeRecord?.sessionDir?.absolutePath, viewerMode) {
-                    if (viewerMode == ViewerMode.COMPARE) {
-                        detectHorizontalDragGestures { change, _ ->
-                            change.consume()
-                            if (size.width > 0) {
-                                splitRatio = (change.position.x / size.width).coerceIn(0.05f, 0.95f)
-                            }
-                        }
-                    } else {
-                        detectTransformGestures { _, pan, zoom, _ ->
-                            val newScale = (zoomScale * zoom).coerceIn(1f, 5f)
-                            zoomScale = newScale
-                            panOffset = if (newScale > 1f) {
-                                val maxX = (size.width * (newScale - 1f)) / 2f
-                                val maxY = (size.height * (newScale - 1f)) / 2f
-                                Offset((panOffset.x + pan.x).coerceIn(-maxX, maxX), (panOffset.y + pan.y).coerceIn(-maxY, maxY))
-                            } else Offset.Zero
-                        }
-                    }
-                }
-                .pointerInput(activeRecord?.sessionDir?.absolutePath, focusMapBitmap, canRefocus, viewerMode) {
-                    detectTapGestures(
-                        onDoubleTap = {
-                            if (viewerMode != ViewerMode.COMPARE) {
-                                zoomScale = if (zoomScale > 1.2f) 1f else 2.5f
-                                panOffset = Offset.Zero
-                            }
-                        },
-                        onTap = { tapOffset ->
-                            val rec = activeRecord ?: return@detectTapGestures
-                            val fmap = focusMapBitmap
-                            if (canRefocus && fmap != null && viewerMode != ViewerMode.COMPARE && size.width > 0 && size.height > 0) {
-                                val cx = size.width / 2f
-                                val cy = size.height / 2f
-                                val nx = (((tapOffset.x - cx - panOffset.x) / zoomScale + cx) / size.width).coerceIn(0f, 1f)
-                                val ny = (((tapOffset.y - cy - panOffset.y) / zoomScale + cy) / size.height).coerceIn(0f, 1f)
-                                val (mapNx, mapNy) = unrotateNorm(nx, ny, rec.metadata.rotationDegrees)
-                                val px = (mapNx * (fmap.width - 1)).toInt().coerceIn(0, fmap.width - 1)
-                                val py = (mapNy * (fmap.height - 1)).toInt().coerceIn(0, fmap.height - 1)
-                                val planeIdx = (fmap.getPixel(px, py) and 0xFF).coerceIn(0, rec.metadata.frameCount - 1)
-                                viewerMode = ViewerMode.REFOCUS
-                                targetPlanePos = planeIdx.toFloat()
-                                tappedDiopter = rec.metadata.diopters.getOrElse(planeIdx) { 0f }
-                                tapReticle = tapOffset
-                            }
-                        }
-                    )
-                },
-            contentAlignment = Alignment.Center
-        ) {
-            if (activeRecord == null) {
-                Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    Text("No saved sessions yet", color = c.textPrimary)
-                    Spacer(modifier = Modifier.height(8.dp))
-                    OutlinedButton(onClick = { onOpenSystemGallery(null) }) {
-                        Text("System Gallery", color = c.textPrimary)
-                    }
-                }
-            } else {
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .graphicsLayer {
-                            scaleX = zoomScale
-                            scaleY = zoomScale
-                            translationX = panOffset.x
-                            translationY = panOffset.y
-                        },
-                    contentAlignment = Alignment.Center
-                ) {
-                    when (viewerMode) {
-                        ViewerMode.ALL_IN_FOCUS -> {
-                            mergedBitmap?.takeIf { !it.isRecycled }?.let {
-                                Image(it.asImageBitmap(), "All-in-focus", contentScale = ContentScale.Fit, modifier = Modifier.fillMaxSize())
-                            } ?: CircularProgressIndicator(color = c.accent)
-                        }
-                        ViewerMode.REFOCUS -> {
-                            if (bmpA != null && !bmpA.isRecycled) {
-                                Image(bmpA.asImageBitmap(), "Refocus plane $idxA", contentScale = ContentScale.Fit, modifier = Modifier.fillMaxSize())
-                                if (bmpB != null && !bmpB.isRecycled && idxB != idxA && frac > 0.01f) {
-                                    Image(
-                                        bmpB.asImageBitmap(),
-                                        "Refocus plane $idxB",
-                                        contentScale = ContentScale.Fit,
-                                        modifier = Modifier.fillMaxSize().alpha(frac)
-                                    )
-                                }
-                            } else {
-                                mergedBitmap?.takeIf { !it.isRecycled }?.let {
-                                    Image(it.asImageBitmap(), "All-in-focus", contentScale = ContentScale.Fit, modifier = Modifier.fillMaxSize())
-                                }
-                            }
-                        }
-                        ViewerMode.COMPARE -> {
-                            // Right side: current optical plane
-                            bmpA?.takeIf { !it.isRecycled }?.let {
-                                Image(it.asImageBitmap(), "Plane", contentScale = ContentScale.Fit, modifier = Modifier.fillMaxSize())
-                            }
-                            // Left side: All-in-Focus clipped to splitRatio
-                            mergedBitmap?.takeIf { !it.isRecycled }?.let {
-                                Image(
-                                    it.asImageBitmap(),
-                                    "All-in-focus compare",
-                                    contentScale = ContentScale.Fit,
-                                    modifier = Modifier
-                                        .fillMaxSize()
-                                        .drawWithContent {
-                                            clipRect(right = size.width * splitRatio) {
-                                                this@drawWithContent.drawContent()
-                                            }
-                                        }
-                                )
-                            }
-                            Canvas(modifier = Modifier.fillMaxSize()) {
-                                val x = size.width * splitRatio
-                                drawLine(c.accent, Offset(x, 0f), Offset(x, size.height), strokeWidth = 2.dp.toPx())
-                                drawCircle(c.accent, radius = 14.dp.toPx(), center = Offset(x, size.height / 2f))
-                                drawCircle(c.onAccent, radius = 5.dp.toPx(), center = Offset(x, size.height / 2f))
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // Tap-to-focus glowing reticle + frosted pill
-        tapReticle?.let { pt ->
-            Canvas(modifier = Modifier.fillMaxSize()) {
-                drawCircle(c.accent, radius = 26.dp.toPx(), center = pt, style = Stroke(2.dp.toPx()))
-                drawLine(c.accent, Offset(pt.x - 10.dp.toPx(), pt.y), Offset(pt.x + 10.dp.toPx(), pt.y), 1.5.dp.toPx())
-                drawLine(c.accent, Offset(pt.x, pt.y - 10.dp.toPx()), Offset(pt.x, pt.y + 10.dp.toPx()), 1.5.dp.toPx())
-            }
-            Box(modifier = Modifier.fillMaxSize()) {
-                Surface(
-                    color = Color.Transparent,
-                    shape = RoundedCornerShape(50),
-                    modifier = Modifier
-                        .offset { IntOffset((pt.x - 46.dp.toPx()).toInt().coerceAtLeast(16), (pt.y + 32.dp.toPx()).toInt()) }
-                        .liquidGlass(RoundedCornerShape(50), isInnerLayer = true, hazeState = viewerHazeState)
-                ) {
-                    Text(
-                        text = String.format(Locale.US, "%.2f D • %s", tappedDiopter, diopterToDistLabel(tappedDiopter)),
-                        fontSize = 11.sp,
-                        color = c.textPrimary,
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
-                    )
-                }
-            }
-        }
-
-        // FLOATING LIQUID-GLASS TOP BAR
-        Row(
-            modifier = Modifier
-                .align(Alignment.TopCenter)
-                .fillMaxWidth()
-                .statusBarsPadding()
-                .padding(horizontal = 12.dp, vertical = 8.dp)
-                .liquidGlass(RoundedCornerShape(50), hazeState = viewerHazeState)
-                .padding(horizontal = 8.dp, vertical = 6.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Box(
-                modifier = Modifier
-                    .size(34.dp)
-                    .liquidGlass(CircleShape, isInnerLayer = true, hazeState = viewerHazeState)
-                    .clickable(onClick = onBack),
-                contentAlignment = Alignment.Center
-            ) {
-                Icon(Icons.AutoMirrored.Rounded.ArrowBack, "Back", tint = c.textPrimary, modifier = Modifier.size(18.dp))
-            }
-            Spacer(modifier = Modifier.width(8.dp))
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = activeRecord?.let { formatReadableDate(it.metadata.timestamp) } ?: "Sessions",
-                    style = MaterialTheme.typography.titleSmall,
-                    fontWeight = FontWeight.Bold,
-                    color = c.textPrimary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-                if (activeRecord != null) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                        activeRecord.metadata.lensSummary?.let { GlassBadge(it) }
-                        GlassBadge(activeRecord.badgeLabel)
-                    }
-                }
-            }
-            if (activeRecord != null) {
-                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                    SmallGlassIcon(Icons.Rounded.Info, "Info", c.textPrimary) { showInfoSheet = true }
-                    SmallGlassIcon(Icons.Rounded.Share, "Share", c.textPrimary) { shareSession(context, activeRecord) }
-                    SmallGlassIcon(Icons.Rounded.Delete, "Delete", c.danger) { showDeleteConfirm = true }
-                }
-            }
-        }
-
-        // FLOATING BOTTOM REFOCUS CARD + FILMSTRIP
         Column(
             modifier = Modifier
-                .align(Alignment.BottomCenter)
-                .fillMaxWidth()
+                .fillMaxSize()
+                .statusBarsPadding()
                 .navigationBarsPadding()
-                .padding(horizontal = 12.dp, vertical = 8.dp),
+                .padding(horizontal = 10.dp, vertical = 6.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
+            // 1. TOP BAR (strictly above photo canvas)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 2.dp, vertical = 2.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                TactileCircleButton(onClick = onBack, size = 34.dp) {
+                    Icon(Icons.AutoMirrored.Rounded.ArrowBack, "Back", tint = c.textPrimary, modifier = Modifier.size(18.dp))
+                }
+                Spacer(modifier = Modifier.width(8.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = activeRecord?.let { formatReadableDate(it.metadata.timestamp) } ?: "Sessions",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = c.textPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    if (activeRecord != null) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                            activeRecord.metadata.lensSummary?.let { SolidBadge(it) }
+                            SolidBadge(activeRecord.badgeLabel)
+                        }
+                    }
+                }
+                if (activeRecord != null) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                        TactileCircleButton(onClick = { showInfoSheet = true }, size = 32.dp) {
+                            Icon(Icons.Rounded.Info, "Info", tint = c.textPrimary, modifier = Modifier.size(16.dp))
+                        }
+                        TactileCircleButton(onClick = { shareSession(context, activeRecord) }, size = 32.dp) {
+                            Icon(Icons.Rounded.Share, "Share", tint = c.textPrimary, modifier = Modifier.size(16.dp))
+                        }
+                        TactileCircleButton(onClick = { showDeleteConfirm = true }, size = 32.dp) {
+                            Icon(Icons.Rounded.Delete, "Delete", tint = c.danger, modifier = Modifier.size(16.dp))
+                        }
+                    }
+                }
+            }
+
+            // 2. STRICTLY BOUNDED PHOTO CANVAS
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(20.dp))
+                    .clipToBounds()
+                    .background(Color.Black)
+                    .border(1.dp, c.surfaceBorder, RoundedCornerShape(20.dp))
+                    .pointerInput(activeRecord?.sessionDir?.absolutePath, viewerMode) {
+                        if (viewerMode == ViewerMode.COMPARE) {
+                            detectHorizontalDragGestures { change, _ ->
+                                change.consume()
+                                if (size.width > 0) {
+                                    splitRatio = (change.position.x / size.width).coerceIn(0.05f, 0.95f)
+                                }
+                            }
+                        } else {
+                            detectTransformGestures { _, pan, zoom, _ ->
+                                val newScale = (zoomScale * zoom).coerceIn(1f, 5f)
+                                zoomScale = newScale
+                                panOffset = if (newScale > 1f) {
+                                    val maxX = (size.width * (newScale - 1f)) / 2f
+                                    val maxY = (size.height * (newScale - 1f)) / 2f
+                                    Offset((panOffset.x + pan.x).coerceIn(-maxX, maxX), (panOffset.y + pan.y).coerceIn(-maxY, maxY))
+                                } else Offset.Zero
+                            }
+                        }
+                    }
+                    .pointerInput(activeRecord?.sessionDir?.absolutePath, focusMapBitmap, canRefocus, viewerMode) {
+                        detectTapGestures(
+                            onDoubleTap = {
+                                if (viewerMode != ViewerMode.COMPARE) {
+                                    zoomScale = if (zoomScale > 1.2f) 1f else 2.5f
+                                    panOffset = Offset.Zero
+                                }
+                            },
+                            onTap = { tapOffset ->
+                                val rec = activeRecord ?: return@detectTapGestures
+                                val fmap = focusMapBitmap
+                                if (canRefocus && fmap != null && viewerMode != ViewerMode.COMPARE && size.width > 0 && size.height > 0) {
+                                    val cx = size.width / 2f
+                                    val cy = size.height / 2f
+                                    val nx = (((tapOffset.x - cx - panOffset.x) / zoomScale + cx) / size.width).coerceIn(0f, 1f)
+                                    val ny = (((tapOffset.y - cy - panOffset.y) / zoomScale + cy) / size.height).coerceIn(0f, 1f)
+                                    val (mapNx, mapNy) = unrotateNorm(nx, ny, rec.metadata.rotationDegrees)
+                                    val px = (mapNx * (fmap.width - 1)).toInt().coerceIn(0, fmap.width - 1)
+                                    val py = (mapNy * (fmap.height - 1)).toInt().coerceIn(0, fmap.height - 1)
+                                    val planeIdx = (fmap.getPixel(px, py) and 0xFF).coerceIn(0, rec.metadata.frameCount - 1)
+                                    viewerMode = ViewerMode.REFOCUS
+                                    targetPlanePos = planeIdx.toFloat()
+                                    tappedDiopter = rec.metadata.diopters.getOrElse(planeIdx) { 0f }
+                                    tapReticle = tapOffset
+                                }
+                            }
+                        )
+                    },
+                contentAlignment = Alignment.Center
+            ) {
+                if (activeRecord == null) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        Text("No saved sessions yet", color = c.hudText)
+                        Spacer(modifier = Modifier.height(10.dp))
+                        TactilePillButton(
+                            text = "System Gallery",
+                            isActive = true,
+                            onClick = { onOpenSystemGallery(null) }
+                        )
+                    }
+                } else {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .graphicsLayer {
+                                scaleX = zoomScale
+                                scaleY = zoomScale
+                                translationX = panOffset.x
+                                translationY = panOffset.y
+                            },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        when (viewerMode) {
+                            ViewerMode.ALL_IN_FOCUS -> {
+                                mergedBitmap?.takeIf { !it.isRecycled }?.let {
+                                    Image(it.asImageBitmap(), "All-in-focus", contentScale = ContentScale.Fit, modifier = Modifier.fillMaxSize())
+                                } ?: CircularProgressIndicator(color = c.accent)
+                            }
+                            ViewerMode.REFOCUS -> {
+                                if (bmpA != null && !bmpA.isRecycled) {
+                                    Image(bmpA.asImageBitmap(), "Refocus plane $idxA", contentScale = ContentScale.Fit, modifier = Modifier.fillMaxSize())
+                                    if (bmpB != null && !bmpB.isRecycled && idxB != idxA && frac > 0.01f) {
+                                        Image(
+                                            bmpB.asImageBitmap(),
+                                            "Refocus plane $idxB",
+                                            contentScale = ContentScale.Fit,
+                                            modifier = Modifier.fillMaxSize().alpha(frac)
+                                        )
+                                    }
+                                } else {
+                                    mergedBitmap?.takeIf { !it.isRecycled }?.let {
+                                        Image(it.asImageBitmap(), "All-in-focus", contentScale = ContentScale.Fit, modifier = Modifier.fillMaxSize())
+                                    }
+                                }
+                            }
+                            ViewerMode.COMPARE -> {
+                                bmpA?.takeIf { !it.isRecycled }?.let {
+                                    Image(it.asImageBitmap(), "Plane", contentScale = ContentScale.Fit, modifier = Modifier.fillMaxSize())
+                                }
+                                mergedBitmap?.takeIf { !it.isRecycled }?.let {
+                                    Image(
+                                        it.asImageBitmap(),
+                                        "All-in-focus compare",
+                                        contentScale = ContentScale.Fit,
+                                        modifier = Modifier
+                                            .fillMaxSize()
+                                            .drawWithContent {
+                                                clipRect(right = size.width * splitRatio) {
+                                                    this@drawWithContent.drawContent()
+                                                }
+                                            }
+                                    )
+                                }
+                                Canvas(modifier = Modifier.fillMaxSize()) {
+                                    val x = size.width * splitRatio
+                                    drawLine(c.accent, Offset(x, 0f), Offset(x, size.height), strokeWidth = 2.dp.toPx())
+                                    drawCircle(c.accent, radius = 14.dp.toPx(), center = Offset(x, size.height / 2f))
+                                    drawCircle(c.onAccent, radius = 5.dp.toPx(), center = Offset(x, size.height / 2f))
+                                }
+                            }
+                        }
+                    }
+
+                    // Tap-to-focus reticle + dark HUD distance pill
+                    tapReticle?.let { pt ->
+                        Canvas(modifier = Modifier.fillMaxSize()) {
+                            drawCircle(c.accent, radius = 26.dp.toPx(), center = pt, style = Stroke(2.dp.toPx()))
+                            drawLine(c.accent, Offset(pt.x - 10.dp.toPx(), pt.y), Offset(pt.x + 10.dp.toPx(), pt.y), 1.5.dp.toPx())
+                            drawLine(c.accent, Offset(pt.x, pt.y - 10.dp.toPx()), Offset(pt.x, pt.y + 10.dp.toPx()), 1.5.dp.toPx())
+                        }
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.TopStart)
+                                .offset {
+                                    IntOffset(
+                                        (pt.x - 46.dp.toPx()).toInt().coerceAtLeast(12),
+                                        (pt.y + 32.dp.toPx()).toInt()
+                                    )
+                                }
+                                .clip(RoundedCornerShape(50))
+                                .background(c.hudBackdrop)
+                                .border(1.dp, c.hudText.copy(alpha = 0.22f), RoundedCornerShape(50))
+                                .padding(horizontal = 8.dp, vertical = 3.dp)
+                        ) {
+                            Text(
+                                text = String.format(Locale.US, "%.2f D • %s", tappedDiopter, diopterToDistLabel(tappedDiopter)),
+                                fontSize = 11.sp,
+                                color = c.hudText
+                            )
+                        }
+                    }
+                }
+            }
+
+            // 3. SOLID REFOCUS DRAWER
             if (activeRecord != null) {
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .liquidGlass(RoundedCornerShape(26.dp), hazeState = viewerHazeState)
-                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                        .clip(RoundedCornerShape(22.dp))
+                        .background(c.surfaceCard)
+                        .border(1.dp, c.surfaceBorder, RoundedCornerShape(22.dp))
+                        .padding(12.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    // 3-Way Segmented Pill: All-in-Focus | Refocus | Compare
+                    // 3-Way TactilePillButton row: All-in-Focus | Refocus | Compare
                     Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .liquidGlass(RoundedCornerShape(50), isInnerLayer = true)
-                            .padding(3.dp),
-                        horizontalArrangement = Arrangement.spacedBy(3.dp)
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         ViewerMode.entries.forEach { mode ->
                             val selected = mode == viewerMode
                             val enabled = mode == ViewerMode.ALL_IN_FOCUS || canRefocus
-                            Box(
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .alpha(if (enabled) 1f else 0.4f)
-                                    .clip(RoundedCornerShape(50))
-                                    .background(if (selected) c.accent else Color.Transparent)
-                                    .clickable(enabled = enabled) { viewerMode = mode }
-                                    .padding(vertical = 6.dp),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Text(
-                                    text = mode.label,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                                    color = if (selected) c.onAccent else c.textPrimary,
-                                    maxLines = 1
-                                )
-                            }
+                            TactilePillButton(
+                                text = mode.label,
+                                isActive = selected,
+                                enabled = enabled,
+                                height = 32.dp,
+                                fontSize = 11.sp,
+                                contentPadding = PaddingValues(horizontal = 8.dp),
+                                modifier = Modifier.weight(1f),
+                                onClick = { viewerMode = mode }
+                            )
                         }
                     }
 
-                    // Vernier Focus Slider with dots at every real optical plane
+                    // Vernier Focus Slider with plane dots
                     AnimatedVisibility(visible = viewerMode != ViewerMode.ALL_IN_FOCUS && canRefocus) {
                         val diopters = activeRecord.metadata.diopters
                         val dIdx = floor(animatedPlanePos).toInt().coerceIn(0, max(0, diopters.lastIndex))
@@ -672,65 +675,73 @@ fun SessionViewerScreen(
                         val f = (animatedPlanePos - dIdx).coerceIn(0f, 1f)
                         val curD = if (diopters.isNotEmpty()) diopters[dIdx] + (diopters[dNext] - diopters[dIdx]) * f else 0f
 
-                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                                Text("Near", style = MaterialTheme.typography.labelSmall, color = c.textSecondary)
-                                Text(
-                                    text = String.format(Locale.US, "%.2f D", curD),
-                                    style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
-                                    fontWeight = FontWeight.Bold,
-                                    color = c.accent
-                                )
-                                Text("Far", style = MaterialTheme.typography.labelSmall, color = c.textSecondary)
-                            }
-                            Box(modifier = Modifier.fillMaxWidth().height(30.dp), contentAlignment = Alignment.Center) {
-                                Canvas(modifier = Modifier.fillMaxWidth().height(10.dp)) {
-                                    val count = max(2, activeRecord.metadata.frameCount)
-                                    for (i in 0 until count) {
-                                        val x = size.width * (i.toFloat() / (count - 1))
-                                        drawCircle(c.light.copy(alpha = 0.5f), radius = 2.dp.toPx(), center = Offset(x, size.height / 2f))
-                                    }
-                                }
-                                Slider(
-                                    value = targetPlanePos,
-                                    onValueChange = { targetPlanePos = it },
-                                    valueRange = 0f..(activeRecord.metadata.frameCount - 1).toFloat(),
-                                    colors = SliderDefaults.colors(
-                                        thumbColor = c.accent,
-                                        activeTrackColor = c.accent,
-                                        inactiveTrackColor = c.light.copy(alpha = 0.16f)
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .background(c.surfaceInner)
+                                    .border(1.dp, c.surfaceBorder, RoundedCornerShape(14.dp))
+                                    .padding(horizontal = 10.dp, vertical = 6.dp)
+                            ) {
+                                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                    Text("Near", style = MaterialTheme.typography.labelSmall, color = c.textSecondary)
+                                    Text(
+                                        text = String.format(Locale.US, "%.2f D (%s)", curD, diopterToDistLabel(curD)),
+                                        style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
+                                        fontWeight = FontWeight.Bold,
+                                        color = c.accent
                                     )
-                                )
+                                    Text("Far", style = MaterialTheme.typography.labelSmall, color = c.textSecondary)
+                                }
+                                Box(modifier = Modifier.fillMaxWidth().height(28.dp), contentAlignment = Alignment.Center) {
+                                    Canvas(modifier = Modifier.fillMaxWidth().height(10.dp)) {
+                                        val count = max(2, activeRecord.metadata.frameCount)
+                                        for (i in 0 until count) {
+                                            val x = size.width * (i.toFloat() / (count - 1))
+                                            drawCircle(c.textSecondary.copy(alpha = 0.45f), radius = 2.dp.toPx(), center = Offset(x, size.height / 2f))
+                                        }
+                                    }
+                                    Slider(
+                                        value = targetPlanePos,
+                                        onValueChange = { targetPlanePos = it },
+                                        valueRange = 0f..(activeRecord.metadata.frameCount - 1).toFloat(),
+                                        colors = SliderDefaults.colors(
+                                            thumbColor = c.accent,
+                                            activeTrackColor = c.accent,
+                                            inactiveTrackColor = c.trackWell
+                                        )
+                                    )
+                                }
                             }
 
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
-                                OutlinedButton(
-                                    onClick = { onExportFocusRackMp4(activeRecord) },
-                                    shape = RoundedCornerShape(50),
-                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-                                    modifier = Modifier.weight(1f)
-                                ) {
-                                    Text("Export Rack MP4", fontSize = 11.sp, color = c.textPrimary, maxLines = 1)
-                                }
-                                Button(
-                                    onClick = { onExportRefocusedCopy(activeRecord, animatedPlanePos) },
-                                    shape = RoundedCornerShape(50),
-                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-                                    colors = ButtonDefaults.buttonColors(containerColor = c.accent, contentColor = c.onAccent),
-                                    modifier = Modifier.weight(1f)
-                                ) {
-                                    Text("Export Focus JPG", fontSize = 11.sp, fontWeight = FontWeight.Bold, maxLines = 1)
-                                }
+                                TactilePillButton(
+                                    text = "Export Rack MP4",
+                                    isActive = false,
+                                    height = 34.dp,
+                                    fontSize = 11.sp,
+                                    modifier = Modifier.weight(1f),
+                                    onClick = { onExportFocusRackMp4(activeRecord) }
+                                )
+                                TactilePillButton(
+                                    text = "Export Focus JPG",
+                                    isActive = true,
+                                    height = 34.dp,
+                                    fontSize = 11.sp,
+                                    modifier = Modifier.weight(1f),
+                                    onClick = { onExportRefocusedCopy(activeRecord, animatedPlanePos) }
+                                )
                             }
                         }
                     }
                 }
             }
 
-            // Bottom Filmstrip + System Gallery pill
+            // 4. COMPACT FILMSTRIP + GALLERY BUTTON (on solid obsidianBg)
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
@@ -745,12 +756,12 @@ fun SessionViewerScreen(
                         val thumb = stripThumbs[rec.sessionDir.absolutePath]
                         Box(
                             modifier = Modifier
-                                .size(54.dp)
+                                .size(50.dp)
                                 .clip(RoundedCornerShape(10.dp))
-                                .background(c.glassInnerFill)
+                                .background(c.surfaceInner)
                                 .border(
                                     width = if (isSel) 2.dp else 1.dp,
-                                    color = if (isSel) c.accent else c.light.copy(alpha = 0.2f),
+                                    color = if (isSel) c.accent else c.surfaceBorder,
                                     shape = RoundedCornerShape(10.dp)
                                 )
                                 .clickable { onSelectSession(idx) }
@@ -761,49 +772,37 @@ fun SessionViewerScreen(
                         }
                     }
                 }
-                Row(
-                    modifier = Modifier
-                        .liquidGlass(RoundedCornerShape(50), hazeState = viewerHazeState)
-                        .clickable { onOpenSystemGallery(activeRecord?.metadata?.mergedUri?.let(Uri::parse)) }
-                        .padding(horizontal = 12.dp, vertical = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(5.dp)
-                ) {
-                    Icon(Icons.Rounded.PhotoLibrary, "System Gallery", tint = c.textPrimary, modifier = Modifier.size(16.dp))
-                    Text("Gallery", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.SemiBold, color = c.textPrimary)
-                }
+                TactilePillButton(
+                    text = "Gallery",
+                    isActive = false,
+                    height = 36.dp,
+                    fontSize = 12.sp,
+                    onClick = { onOpenSystemGallery(activeRecord?.metadata?.mergedUri?.let(Uri::parse)) }
+                )
             }
         }
 
         SnackbarHost(
             hostState = snackbarHostState,
-            modifier = Modifier.align(Alignment.TopCenter).statusBarsPadding().padding(top = 72.dp)
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .statusBarsPadding()
+                .padding(top = 56.dp, start = 16.dp, end = 16.dp)
         )
     }
 }
 
 @Composable
-private fun GlassBadge(text: String) {
+private fun SolidBadge(text: String) {
     val c = LocalStackColors.current
     Box(
         modifier = Modifier
-            .liquidGlass(RoundedCornerShape(6.dp), isInnerLayer = true)
+            .clip(RoundedCornerShape(6.dp))
+            .background(c.surfaceInner)
+            .border(1.dp, c.surfaceBorder, RoundedCornerShape(6.dp))
             .padding(horizontal = 5.dp, vertical = 1.dp)
     ) {
-        Text(text, fontSize = 9.sp, fontWeight = FontWeight.SemiBold, color = c.textPrimary)
-    }
-}
-
-@Composable
-private fun SmallGlassIcon(icon: androidx.compose.ui.graphics.vector.ImageVector, desc: String, tint: Color, onClick: () -> Unit) {
-    Box(
-        modifier = Modifier
-            .size(32.dp)
-            .liquidGlass(CircleShape, isInnerLayer = true)
-            .clickable(onClick = onClick),
-        contentAlignment = Alignment.Center
-    ) {
-        Icon(icon, desc, tint = tint, modifier = Modifier.size(16.dp))
+        Text(text, fontSize = 9.sp, fontWeight = FontWeight.SemiBold, color = c.textSecondary)
     }
 }
 

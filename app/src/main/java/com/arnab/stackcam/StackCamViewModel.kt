@@ -13,6 +13,7 @@ import com.arnab.stackcam.camera.CalibrationManager
 import com.arnab.stackcam.camera.Camera2BracketingManager
 import com.arnab.stackcam.camera.CameraCalibrationInfo
 import com.arnab.stackcam.camera.CameraModule
+import com.arnab.stackcam.camera.FlashMode
 import com.arnab.stackcam.camera.SensorProfile
 import com.arnab.stackcam.storage.FocusRackVideoExporter
 import com.arnab.stackcam.storage.GallerySaver
@@ -64,6 +65,8 @@ data class StackUiState(
     val supportsManualControl: Boolean = false,
     val supportsRaw: Boolean = false,
     val isRawEnabled: Boolean = false,
+    val supportsFlash: Boolean = false,
+    val flashMode: FlashMode = FlashMode.OFF,
     val isAiMergeEnabled: Boolean = false,
     val isFocusPeakingEnabled: Boolean = false,
     val isFixedFocusLens: Boolean = false,
@@ -297,6 +300,7 @@ class StackCamViewModel(application: Application) : AndroidViewModel(application
         minFocusDistance: Float,
         supportsManualControl: Boolean,
         supportsRaw: Boolean,
+        supportsFlash: Boolean = false,
         nativeEngineReady: Boolean,
         calibrationInfo: CameraCalibrationInfo,
         imuSensorStatus: String = "Unavailable",
@@ -341,6 +345,8 @@ class StackCamViewModel(application: Application) : AndroidViewModel(application
                 supportsManualControl = supportsManualControl,
                 supportsRaw = supportsRaw,
                 isRawEnabled = if (supportsRaw) state.isRawEnabled else false,
+                supportsFlash = supportsFlash,
+                flashMode = if (supportsFlash) state.flashMode else FlashMode.OFF,
                 isFixedFocusLens = isFixedFocusLens,
                 isHdrEnabled = if (isFixedFocusLens) true else state.isHdrEnabled,
                 rangePickerStep = if (isFixedFocusLens) RangePickerStep.OFF else state.rangePickerStep,
@@ -395,6 +401,27 @@ class StackCamViewModel(application: Application) : AndroidViewModel(application
         val next = !state.isRawEnabled
         _uiState.update { it.copy(isRawEnabled = next) }
         cameraManager.reconfigureRawOutput(next)
+    }
+
+    fun cycleFlashMode(cameraManager: Camera2BracketingManager) {
+        val state = _uiState.value
+        if (state.isBusy || !state.supportsFlash) return
+        val next = when (state.flashMode) {
+            FlashMode.OFF -> FlashMode.TORCH
+            FlashMode.TORCH -> FlashMode.AUTO
+            FlashMode.AUTO -> FlashMode.OFF
+        }
+        cameraManager.setFlashMode(next)
+        _uiState.update {
+            it.copy(
+                flashMode = next,
+                processingState = if (next == FlashMode.AUTO) {
+                    ProcessingState.Info("Auto Flash: single/reference shots only (use Torch for focus stacks)")
+                } else {
+                    it.processingState
+                }
+            )
+        }
     }
 
     fun toggleAiMerge() {

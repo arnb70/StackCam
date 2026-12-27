@@ -29,8 +29,8 @@ android {
         applicationId = "com.arnab.stackcam"
         minSdk = 26
         targetSdk = 35
-        versionCode = 14
-        versionName = "01.00.07"
+        versionCode = 15
+        versionName = "01.00.08"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
@@ -194,7 +194,6 @@ dependencies {
     implementation("androidx.compose.ui:ui-tooling-preview")
     implementation("androidx.compose.material3:material3")
     implementation("androidx.compose.material:material-icons-extended")
-    implementation("dev.chrisbanes.haze:haze:1.1.0")
 
     // OpenCV 4.13.0 Android SDK (Maven Central, includes Prefab module OpenCV::opencv_java4)
     implementation("org.opencv:opencv:4.13.0")

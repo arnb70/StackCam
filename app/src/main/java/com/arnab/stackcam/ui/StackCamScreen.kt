@@ -7,9 +7,6 @@ import android.view.TextureView
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateDpAsState
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
@@ -19,14 +16,12 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -45,24 +40,20 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.FlashAuto
+import androidx.compose.material.icons.rounded.FlashOff
+import androidx.compose.material.icons.rounded.FlashOn
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Menu
 import androidx.compose.material.icons.rounded.NoPhotography
 import androidx.compose.material.icons.rounded.PhotoLibrary
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.RangeSlider
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
-import androidx.compose.material3.Surface
-import androidx.compose.material3.Switch
-import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -74,8 +65,9 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
@@ -88,7 +80,6 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
-import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -100,20 +91,19 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
-import androidx.compose.ui.window.DialogWindowProvider
 import com.arnab.stackcam.BuildConfig
 import com.arnab.stackcam.ExposureControl
 import com.arnab.stackcam.ProcessingState
 import com.arnab.stackcam.RangePickerStep
 import com.arnab.stackcam.StackUiState
 import com.arnab.stackcam.camera.CameraModule
+import com.arnab.stackcam.camera.FlashMode
 import com.arnab.stackcam.ui.theme.LocalStackColors
 import com.arnab.stackcam.ui.theme.StackCamPalette
-import com.arnab.stackcam.ui.theme.applyOriginOsWindowBlur
-import com.arnab.stackcam.ui.theme.liquidGlass
+import com.arnab.stackcam.ui.theme.TactileCircleButton
+import com.arnab.stackcam.ui.theme.TactilePillButton
+import com.arnab.stackcam.ui.theme.TactileSwitch
 import com.arnab.stackcam.util.CrashLogger
-import dev.chrisbanes.haze.HazeState
-import dev.chrisbanes.haze.haze
 import kotlinx.coroutines.delay
 import java.util.Locale
 import kotlin.math.abs
@@ -154,7 +144,7 @@ private fun formatShutter(ns: Long): String {
 private fun formatDistance(diopter: Float): String {
     if (diopter < 0.1f) return "∞"
     val cm = (100f / diopter).roundToInt()
-    return if (cm >= 100) String.format(Locale.US, "%.2fm", cm / 100f) else "${cm}cm"
+    return if (cm >= 100) String.format(Locale.US, "%.1f m", cm / 100f) else "$cm cm"
 }
 
 private fun tabular(base: TextStyle): TextStyle = base.copy(fontFeatureSettings = "tnum")
@@ -172,6 +162,7 @@ fun StackCamScreen(
     onSurfaceAvailable: (SurfaceTexture) -> Unit,
     onSurfaceDestroyed: () -> Unit,
     onToggleRaw: () -> Unit,
+    onCycleFlashMode: () -> Unit,
     onToggleAiMerge: () -> Unit,
     onToggleFocusPeaking: () -> Unit,
     onToggleRangePicker: () -> Unit,
@@ -204,7 +195,6 @@ fun StackCamScreen(
     val c = LocalStackColors.current
     val haptic = LocalHapticFeedback.current
     val snackbarHostState = remember { SnackbarHostState() }
-    val hazeState = remember { HazeState() }
 
     var showQuickThemeSheet by remember { mutableStateOf(false) }
     var isDraggingFocusSlider by remember { mutableStateOf(false) }
@@ -297,437 +287,495 @@ fun StackCamScreen(
     }
 
     uiState.lowStorageWarningMessage?.let { warningMsg ->
-        GlassDialog(onDismiss = onDismissLowStorageWarning) {
+        SolidDialog(onDismiss = onDismissLowStorageWarning) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .liquidGlass(RoundedCornerShape(28.dp))
+                    .clip(RoundedCornerShape(22.dp))
+                    .background(c.surfaceCard)
+                    .border(1.dp, c.surfaceBorder, RoundedCornerShape(22.dp))
                     .padding(20.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-                Text("Low Storage for RAW Burst", style = MaterialTheme.typography.titleMedium, color = c.textPrimary)
+                Text("Low Storage for RAW Burst", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold, color = c.textPrimary)
                 Text(warningMsg, style = MaterialTheme.typography.bodySmall, color = c.textSecondary)
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
                     TextButton(onClick = onDismissLowStorageWarning) {
                         Text("Cancel", color = c.textSecondary)
                     }
                     Spacer(modifier = Modifier.width(8.dp))
-                    Button(
+                    TactilePillButton(
+                        text = "Shoot Anyway",
+                        isActive = true,
                         onClick = onConfirmLowStorageCapture,
-                        colors = ButtonDefaults.buttonColors(containerColor = c.accent, contentColor = c.onAccent),
-                        shape = RoundedCornerShape(50)
-                    ) {
-                        Text("Shoot Anyway", fontWeight = FontWeight.SemiBold)
-                    }
+                        height = 34.dp
+                    )
                 }
             }
         }
     }
 
+    // STRICT VERTICAL COLUMN — ZERO OVERLAP, ZERO BLEEDING BEHIND PANELS
     Box(
         modifier = Modifier
             .fillMaxSize()
             .background(c.obsidianBg)
     ) {
-        // FULL-BLEED CAMERA PREVIEW LAYER (wrapped in Haze source)
-        if (hasCameraPermission) {
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .haze(state = hazeState)
-                    .pointerInput(uiState.availableModules, uiState.selectedModuleId, uiState.isBusy) {
-                        detectTransformGestures { _, _, zoom, _ ->
-                            if (uiState.isBusy || uiState.availableModules.size <= 1) return@detectTransformGestures
-                            pinchAccum *= zoom
-                            val curIdx = uiState.availableModules.indexOfFirst { it.selectionKey == uiState.selectedModuleId }
-                            if (curIdx >= 0 && pinchAccum > 1.28f && curIdx < uiState.availableModules.lastIndex) {
-                                pinchAccum = 1f
-                                onSelectCameraModule(uiState.availableModules[curIdx + 1])
-                            } else if (curIdx > 0 && pinchAccum < 0.78f) {
-                                pinchAccum = 1f
-                                onSelectCameraModule(uiState.availableModules[curIdx - 1])
-                            }
-                        }
-                    }
-            ) {
-                CameraPreview(
-                    previewSize = previewSize,
-                    modifier = Modifier.fillMaxSize(),
-                    onSurfaceAvailable = onSurfaceAvailable,
-                    onSurfaceDestroyed = onSurfaceDestroyed,
-                    onTextureViewReady = { textureViewRef = it }
-                )
-            }
-
-            // HUD Overlay Canvas (grid, focus peaking, IMU horizon, tap-to-focus reticle)
-            Canvas(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .pointerInput(Unit) {
-                        detectTapGestures { offset ->
-                            if (size.width > 0 && size.height > 0) {
-                                focusTapOffset = offset
-                                lastTapNorm = Offset(
-                                    (offset.x / size.width).coerceIn(0f, 1f),
-                                    (offset.y / size.height).coerceIn(0f, 1f)
-                                )
-                                onTapToFocus(lastTapNorm.x, lastTapNorm.y)
-                            }
-                        }
-                    }
-            ) {
-                if (uiState.showGrid) {
-                    val gridColor = c.light.copy(alpha = 0.12f)
-                    val thirdW = size.width / 3f
-                    val thirdH = size.height / 3f
-                    drawLine(gridColor, Offset(thirdW, 0f), Offset(thirdW, size.height), strokeWidth = 1f)
-                    drawLine(gridColor, Offset(thirdW * 2f, 0f), Offset(thirdW * 2f, size.height), strokeWidth = 1f)
-                    drawLine(gridColor, Offset(0f, thirdH), Offset(size.width, thirdH), strokeWidth = 1f)
-                    drawLine(gridColor, Offset(0f, thirdH * 2f), Offset(size.width, thirdH * 2f), strokeWidth = 1f)
-                }
-
-                // Live Focus Peaking Overlay
-                val peak = if (uiState.isFocusPeakingEnabled && peakingTick >= 0) peakingBitmap else null
-                if (peak != null && !peak.isRecycled && peak.width > 0 && peak.height > 0) {
-                    val viewRatio = size.width / size.height.coerceAtLeast(1f)
-                    val bmpRatio = peak.width.toFloat() / peak.height.toFloat()
-                    val srcW: Int
-                    val srcH: Int
-                    val srcX: Int
-                    val srcY: Int
-                    if (bmpRatio > viewRatio) {
-                        srcH = peak.height
-                        srcW = (srcH * viewRatio).toInt().coerceIn(1, peak.width)
-                        srcX = (peak.width - srcW) / 2
-                        srcY = 0
-                    } else {
-                        srcW = peak.width
-                        srcH = (srcW / viewRatio).toInt().coerceIn(1, peak.height)
-                        srcX = 0
-                        srcY = (peak.height - srcH) / 2
-                    }
-                    drawImage(
-                        image = peak.asImageBitmap(),
-                        srcOffset = IntOffset(srcX, srcY),
-                        srcSize = IntSize(srcW, srcH),
-                        dstOffset = IntOffset.Zero,
-                        dstSize = IntSize(size.width.toInt(), size.height.toInt())
-                    )
-                }
-
-                // IMU Horizon Level Line (snaps bright within ±1°)
-                if (uiState.showHorizon) {
-                    val isLevel = abs(rollDegrees) <= 1.0f
-                    val lineColor = if (isLevel) c.accent else c.light.copy(alpha = 0.45f)
-                    val halfSpan = 56.dp.toPx()
-                    val center = Offset(size.width / 2f, size.height / 2f)
-                    rotate(degrees = -rollDegrees, pivot = center) {
-                        drawLine(lineColor, Offset(center.x - halfSpan, center.y), Offset(center.x - 16.dp.toPx(), center.y), strokeWidth = if (isLevel) 2.5.dp.toPx() else 1.3.dp.toPx(), cap = StrokeCap.Round)
-                        drawLine(lineColor, Offset(center.x + 16.dp.toPx(), center.y), Offset(center.x + halfSpan, center.y), strokeWidth = if (isLevel) 2.5.dp.toPx() else 1.3.dp.toPx(), cap = StrokeCap.Round)
-                    }
-                }
-
-                // Minimal L-shaped tap-to-focus reticle
-                focusTapOffset?.let { pt ->
-                    val r = 28.dp.toPx()
-                    val len = 10.dp.toPx()
-                    val stroke = 2.dp.toPx()
-                    val col = c.accent
-                    // Top-left
-                    drawLine(col, Offset(pt.x - r, pt.y - r), Offset(pt.x - r + len, pt.y - r), stroke, StrokeCap.Round)
-                    drawLine(col, Offset(pt.x - r, pt.y - r), Offset(pt.x - r, pt.y - r + len), stroke, StrokeCap.Round)
-                    // Top-right
-                    drawLine(col, Offset(pt.x + r, pt.y - r), Offset(pt.x + r - len, pt.y - r), stroke, StrokeCap.Round)
-                    drawLine(col, Offset(pt.x + r, pt.y - r), Offset(pt.x + r, pt.y - r + len), stroke, StrokeCap.Round)
-                    // Bottom-left
-                    drawLine(col, Offset(pt.x - r, pt.y + r), Offset(pt.x - r + len, pt.y + r), stroke, StrokeCap.Round)
-                    drawLine(col, Offset(pt.x - r, pt.y + r), Offset(pt.x - r, pt.y + r - len), stroke, StrokeCap.Round)
-                    // Bottom-right
-                    drawLine(col, Offset(pt.x + r, pt.y + r), Offset(pt.x + r - len, pt.y + r), stroke, StrokeCap.Round)
-                    drawLine(col, Offset(pt.x + r, pt.y + r), Offset(pt.x + r, pt.y + r - len), stroke, StrokeCap.Round)
-                }
-            }
-
-            // Frosted focus distance pill under reticle
-            focusTapOffset?.let { pt ->
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                ) {
-                    val estDiopter = if (uiState.rangePickerStep == RangePickerStep.PICK_FAR) uiState.farDiopter else uiState.nearDiopter
-                    Surface(
-                        color = Color.Transparent,
-                        shape = RoundedCornerShape(50),
-                        modifier = Modifier
-                            .offset { IntOffset((pt.x - 44.dp.toPx()).toInt().coerceAtLeast(16), (pt.y + 34.dp.toPx()).toInt()) }
-                            .liquidGlass(RoundedCornerShape(50), isInnerLayer = true, hazeState = hazeState)
-                    ) {
-                        Text(
-                            text = String.format(Locale.US, "%.1f D • %s", estDiopter, formatDistance(estDiopter)),
-                            style = tabular(MaterialTheme.typography.labelSmall),
-                            color = c.textPrimary,
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
-                        )
-                    }
-                }
-            }
-
-            // 80ms shutter blink
-            if (shutterBlink) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .background(Color.Black.copy(alpha = 0.55f))
-                )
-            }
-
-            // 2.5x Focus-Check Magnifier Loupe in top-right while dragging Near/Far sliders
-            AnimatedVisibility(
-                visible = isDraggingFocusSlider && !uiState.isBusy && loupeBitmap != null,
-                enter = fadeIn(tween(100)),
-                exit = fadeOut(tween(400)),
-                modifier = Modifier
-                    .align(Alignment.TopEnd)
-                    .statusBarsPadding()
-                    .padding(top = 104.dp, end = 16.dp)
-            ) {
-                Box(
-                    modifier = Modifier
-                        .size(116.dp)
-                        .clip(CircleShape)
-                        .border(2.dp, c.accent, CircleShape)
-                        .background(c.obsidianBg),
-                    contentAlignment = Alignment.Center
-                ) {
-                    loupeBitmap?.takeIf { !it.isRecycled }?.let { lb ->
-                        Image(
-                            bitmap = lb.asImageBitmap(),
-                            contentDescription = "2.5x focus magnifier",
-                            contentScale = ContentScale.Crop,
-                            modifier = Modifier.fillMaxSize()
-                        )
-                    }
-                    Canvas(modifier = Modifier.fillMaxSize()) {
-                        val center = Offset(size.width / 2f, size.height / 2f)
-                        drawLine(c.accent.copy(alpha = 0.8f), Offset(center.x - 10.dp.toPx(), center.y), Offset(center.x + 10.dp.toPx(), center.y), 1.5f)
-                        drawLine(c.accent.copy(alpha = 0.8f), Offset(center.x, center.y - 10.dp.toPx()), Offset(center.x, center.y + 10.dp.toPx()), 1.5f)
-                    }
-                    Surface(
-                        color = Color.Transparent,
-                        shape = RoundedCornerShape(50),
-                        modifier = Modifier
-                            .align(Alignment.BottomCenter)
-                            .padding(bottom = 6.dp)
-                            .liquidGlass(RoundedCornerShape(50), isInnerLayer = true)
-                    ) {
-                        Text(
-                            text = "2.5x",
-                            style = tabular(MaterialTheme.typography.labelSmall),
-                            color = c.textPrimary,
-                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp)
-                        )
-                    }
-                }
-            }
-        } else {
-            // Permission prompt on frosted surface
-            Column(
-                horizontalAlignment = Alignment.CenterHorizontally,
-                modifier = Modifier
-                    .align(Alignment.Center)
-                    .padding(32.dp)
-                    .liquidGlass(RoundedCornerShape(28.dp))
-                    .padding(24.dp)
-            ) {
-                Icon(Icons.Rounded.NoPhotography, contentDescription = null, tint = c.accent, modifier = Modifier.size(44.dp))
-                Spacer(modifier = Modifier.height(10.dp))
-                Text("Camera Permission Needed", style = MaterialTheme.typography.titleMedium, color = c.textPrimary)
-                Spacer(modifier = Modifier.height(6.dp))
-                Text(
-                    "Grant access so StackCam can capture focus & HDR stacks.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = c.textSecondary,
-                    textAlign = TextAlign.Center
-                )
-                Spacer(modifier = Modifier.height(16.dp))
-                Button(
-                    onClick = onRequestCameraPermission,
-                    colors = ButtonDefaults.buttonColors(containerColor = c.accent, contentColor = c.onAccent),
-                    shape = RoundedCornerShape(50)
-                ) {
-                    Text("Grant Camera Permission", fontWeight = FontWeight.SemiBold)
-                }
-            }
-        }
-
-        // FLOATING TOP BAR + TELEMETRY/HISTOGRAM SUB-ROW
         Column(
             modifier = Modifier
-                .align(Alignment.TopCenter)
-                .fillMaxWidth()
+                .fillMaxSize()
                 .statusBarsPadding()
-                .padding(horizontal = 12.dp, vertical = 8.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(6.dp)
+                .navigationBarsPadding()
+                .padding(horizontal = 10.dp, vertical = 6.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
+            // 1. TOP BAR (strictly above viewfinder on solid obsidianBg)
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .liquidGlass(RoundedCornerShape(50), hazeState = hazeState)
-                    .padding(start = 16.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
+                    .padding(horizontal = 2.dp, vertical = 2.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
                 Text(
                     text = "StackCam ${BuildConfig.VERSION_NAME}",
-                    style = tabular(MaterialTheme.typography.titleSmall),
-                    fontWeight = FontWeight.Bold,
-                    color = c.textPrimary,
+                    style = TextStyle(
+                        fontSize = 16.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        fontFeatureSettings = "tnum",
+                        color = c.textPrimary
+                    ),
                     maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false)
                 )
+
+                Spacer(modifier = Modifier.width(6.dp))
 
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(5.dp)
                 ) {
-                    GlassToggleChip("Peak", uiState.isFocusPeakingEnabled, !uiState.isBusy, hazeState, onToggleFocusPeaking)
-                    GlassToggleChip("AI", uiState.isAiMergeEnabled, !uiState.isBusy, hazeState, onToggleAiMerge)
-                    GlassToggleChip(
-                        "RAW",
-                        uiState.isRawEnabled,
-                        uiState.supportsRaw && !uiState.isBusy,
-                        hazeState,
-                        onToggleRaw
+                    TactilePillButton(
+                        text = "Peak",
+                        isActive = uiState.isFocusPeakingEnabled,
+                        enabled = !uiState.isBusy,
+                        height = 30.dp,
+                        fontSize = 11.sp,
+                        contentPadding = PaddingValues(horizontal = 10.dp),
+                        onClick = onToggleFocusPeaking
                     )
-                    Box(
-                        modifier = Modifier
-                            .size(32.dp)
-                            .liquidGlass(CircleShape, isInnerLayer = true, hazeState = hazeState)
-                            .clickable(enabled = !uiState.isBusy) { onOpenCalibrationDialog() },
-                        contentAlignment = Alignment.Center
+                    TactilePillButton(
+                        text = "AI",
+                        isActive = uiState.isAiMergeEnabled,
+                        enabled = !uiState.isBusy,
+                        height = 30.dp,
+                        fontSize = 11.sp,
+                        contentPadding = PaddingValues(horizontal = 10.dp),
+                        onClick = onToggleAiMerge
+                    )
+                    TactilePillButton(
+                        text = "RAW",
+                        isActive = uiState.isRawEnabled,
+                        enabled = uiState.supportsRaw && !uiState.isBusy,
+                        height = 30.dp,
+                        fontSize = 11.sp,
+                        contentPadding = PaddingValues(horizontal = 10.dp),
+                        onClick = onToggleRaw
+                    )
+                    val flashIcon = when (uiState.flashMode) {
+                        FlashMode.OFF -> Icons.Rounded.FlashOff
+                        FlashMode.TORCH -> Icons.Rounded.FlashOn
+                        FlashMode.AUTO -> Icons.Rounded.FlashAuto
+                    }
+                    TactileCircleButton(
+                        onClick = onCycleFlashMode,
+                        size = 32.dp,
+                        isActive = uiState.flashMode != FlashMode.OFF,
+                        enabled = uiState.supportsFlash && !uiState.isBusy
+                    ) {
+                        Icon(
+                            imageVector = flashIcon,
+                            contentDescription = "Flash / Torch mode",
+                            tint = if (uiState.flashMode != FlashMode.OFF) c.onAccent else c.textPrimary,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
+                    TactileCircleButton(
+                        onClick = onOpenCalibrationDialog,
+                        size = 32.dp,
+                        enabled = !uiState.isBusy
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.Menu,
                             contentDescription = "Settings & themes",
                             tint = c.textPrimary,
-                            modifier = Modifier.size(18.dp)
+                            modifier = Modifier.size(17.dp)
                         )
                     }
                 }
             }
 
-            // Telemetry + Mini Histogram Sub-Row
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalAlignment = Alignment.CenterVertically
+            // 2. STRICTLY BOUNDED VIEWFINDER (never crosses behind Top Bar, Drawer, or Shutter)
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(20.dp))
+                    .clipToBounds()
+                    .background(Color.Black)
+                    .border(1.dp, c.surfaceBorder, RoundedCornerShape(20.dp))
             ) {
-                val activeExp = uiState.manualShutterNs ?: uiState.liveShutterNs
-                val activeIso = uiState.manualIso ?: uiState.liveIso
-                val isManualExp = uiState.manualIso != null || uiState.manualShutterNs != null
-                Row(
-                    modifier = Modifier
-                        .liquidGlass(RoundedCornerShape(50), isInnerLayer = true, hazeState = hazeState)
-                        .padding(horizontal = 12.dp, vertical = 5.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(5.dp)
-                ) {
-                    if (uiState.isBusy) {
-                        Icon(Icons.Rounded.Lock, contentDescription = null, tint = c.accent, modifier = Modifier.size(12.dp))
-                    } else if (isManualExp) {
+                if (hasCameraPermission) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .pointerInput(uiState.availableModules, uiState.selectedModuleId, uiState.isBusy) {
+                                detectTransformGestures { _, _, zoom, _ ->
+                                    if (uiState.isBusy || uiState.availableModules.size <= 1) return@detectTransformGestures
+                                    pinchAccum *= zoom
+                                    val curIdx = uiState.availableModules.indexOfFirst { it.selectionKey == uiState.selectedModuleId }
+                                    if (curIdx >= 0 && pinchAccum > 1.28f && curIdx < uiState.availableModules.lastIndex) {
+                                        pinchAccum = 1f
+                                        onSelectCameraModule(uiState.availableModules[curIdx + 1])
+                                    } else if (curIdx > 0 && pinchAccum < 0.78f) {
+                                        pinchAccum = 1f
+                                        onSelectCameraModule(uiState.availableModules[curIdx - 1])
+                                    }
+                                }
+                            }
+                    ) {
+                        CameraPreview(
+                            previewSize = previewSize,
+                            modifier = Modifier.fillMaxSize(),
+                            onSurfaceAvailable = onSurfaceAvailable,
+                            onSurfaceDestroyed = onSurfaceDestroyed,
+                            onTextureViewReady = { textureViewRef = it }
+                        )
+                    }
+
+                    // Viewfinder HUD Canvas (12% grid, peaking, horizon, center tick, L-reticle)
+                    Canvas(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .pointerInput(Unit) {
+                                detectTapGestures { offset ->
+                                    if (size.width > 0 && size.height > 0) {
+                                        focusTapOffset = offset
+                                        lastTapNorm = Offset(
+                                            (offset.x / size.width).coerceIn(0f, 1f),
+                                            (offset.y / size.height).coerceIn(0f, 1f)
+                                        )
+                                        onTapToFocus(lastTapNorm.x, lastTapNorm.y)
+                                    }
+                                }
+                            }
+                    ) {
+                        if (uiState.showGrid) {
+                            val gridColor = Color.White.copy(alpha = 0.12f)
+                            val thirdW = size.width / 3f
+                            val thirdH = size.height / 3f
+                            drawLine(gridColor, Offset(thirdW, 0f), Offset(thirdW, size.height), strokeWidth = 1f)
+                            drawLine(gridColor, Offset(thirdW * 2f, 0f), Offset(thirdW * 2f, size.height), strokeWidth = 1f)
+                            drawLine(gridColor, Offset(0f, thirdH), Offset(size.width, thirdH), strokeWidth = 1f)
+                            drawLine(gridColor, Offset(0f, thirdH * 2f), Offset(size.width, thirdH * 2f), strokeWidth = 1f)
+                        }
+
+                        // Focus peaking overlay
+                        val peak = if (uiState.isFocusPeakingEnabled && peakingTick >= 0) peakingBitmap else null
+                        if (peak != null && !peak.isRecycled && peak.width > 0 && peak.height > 0) {
+                            val viewRatio = size.width / size.height.coerceAtLeast(1f)
+                            val bmpRatio = peak.width.toFloat() / peak.height.toFloat()
+                            val srcW: Int
+                            val srcH: Int
+                            val srcX: Int
+                            val srcY: Int
+                            if (bmpRatio > viewRatio) {
+                                srcH = peak.height
+                                srcW = (srcH * viewRatio).toInt().coerceIn(1, peak.width)
+                                srcX = (peak.width - srcW) / 2
+                                srcY = 0
+                            } else {
+                                srcW = peak.width
+                                srcH = (srcW / viewRatio).toInt().coerceIn(1, peak.height)
+                                srcX = 0
+                                srcY = (peak.height - srcH) / 2
+                            }
+                            drawImage(
+                                image = peak.asImageBitmap(),
+                                srcOffset = IntOffset(srcX, srcY),
+                                srcSize = IntSize(srcW, srcH),
+                                dstOffset = IntOffset.Zero,
+                                dstSize = IntSize(size.width.toInt(), size.height.toInt())
+                            )
+                        }
+
+                        // IMU Horizon level line + center tick
+                        if (uiState.showHorizon) {
+                            val isLevel = abs(rollDegrees) <= 1.0f
+                            val lineColor = if (isLevel) c.accent else Color.White.copy(alpha = 0.50f)
+                            val halfSpan = 56.dp.toPx()
+                            val center = Offset(size.width / 2f, size.height / 2f)
+                            // Fixed center tick
+                            drawLine(
+                                color = Color.White.copy(alpha = 0.45f),
+                                start = Offset(center.x, center.y - 6.dp.toPx()),
+                                end = Offset(center.x, center.y + 6.dp.toPx()),
+                                strokeWidth = 1.2.dp.toPx(),
+                                cap = StrokeCap.Round
+                            )
+                            rotate(degrees = -rollDegrees, pivot = center) {
+                                drawLine(
+                                    lineColor,
+                                    Offset(center.x - halfSpan, center.y),
+                                    Offset(center.x - 14.dp.toPx(), center.y),
+                                    strokeWidth = if (isLevel) 2.5.dp.toPx() else 1.4.dp.toPx(),
+                                    cap = StrokeCap.Round
+                                )
+                                drawLine(
+                                    lineColor,
+                                    Offset(center.x + 14.dp.toPx(), center.y),
+                                    Offset(center.x + halfSpan, center.y),
+                                    strokeWidth = if (isLevel) 2.5.dp.toPx() else 1.4.dp.toPx(),
+                                    cap = StrokeCap.Round
+                                )
+                            }
+                        }
+
+                        // L-shaped tap-to-focus reticle
+                        focusTapOffset?.let { pt ->
+                            val r = 28.dp.toPx()
+                            val len = 10.dp.toPx()
+                            val stroke = 2.dp.toPx()
+                            val col = c.accent
+                            drawLine(col, Offset(pt.x - r, pt.y - r), Offset(pt.x - r + len, pt.y - r), stroke, StrokeCap.Round)
+                            drawLine(col, Offset(pt.x - r, pt.y - r), Offset(pt.x - r, pt.y - r + len), stroke, StrokeCap.Round)
+                            drawLine(col, Offset(pt.x + r, pt.y - r), Offset(pt.x + r - len, pt.y - r), stroke, StrokeCap.Round)
+                            drawLine(col, Offset(pt.x + r, pt.y - r), Offset(pt.x + r, pt.y - r + len), stroke, StrokeCap.Round)
+                            drawLine(col, Offset(pt.x - r, pt.y + r), Offset(pt.x - r + len, pt.y + r), stroke, StrokeCap.Round)
+                            drawLine(col, Offset(pt.x - r, pt.y + r), Offset(pt.x - r, pt.y + r - len), stroke, StrokeCap.Round)
+                            drawLine(col, Offset(pt.x + r, pt.y + r), Offset(pt.x + r - len, pt.y + r), stroke, StrokeCap.Round)
+                            drawLine(col, Offset(pt.x + r, pt.y + r), Offset(pt.x + r, pt.y + r - len), stroke, StrokeCap.Round)
+                        }
+                    }
+
+                    // Focus distance pill under tap-to-focus reticle
+                    focusTapOffset?.let { pt ->
+                        val estDiopter = if (uiState.rangePickerStep == RangePickerStep.PICK_FAR) uiState.farDiopter else uiState.nearDiopter
                         Box(
                             modifier = Modifier
-                                .clip(RoundedCornerShape(4.dp))
-                                .background(c.accent)
-                                .padding(horizontal = 4.dp, vertical = 1.dp)
+                                .offset {
+                                    IntOffset(
+                                        (pt.x - 44.dp.toPx()).toInt().coerceAtLeast(12),
+                                        (pt.y + 34.dp.toPx()).toInt()
+                                    )
+                                }
+                                .clip(RoundedCornerShape(50))
+                                .background(c.hudBackdrop)
+                                .border(1.dp, c.hudText.copy(alpha = 0.22f), RoundedCornerShape(50))
+                                .padding(horizontal = 8.dp, vertical = 3.dp)
                         ) {
-                            Text("M", fontSize = 9.sp, fontWeight = FontWeight.Bold, color = c.onAccent)
+                            Text(
+                                text = String.format(Locale.US, "%.1f D • %s", estDiopter, formatDistance(estDiopter)),
+                                style = tabular(MaterialTheme.typography.labelSmall),
+                                color = c.hudText
+                            )
                         }
                     }
-                    Text(
-                        text = String.format(
-                            Locale.US,
-                            "%s • ISO %d • f/%.2f",
-                            formatShutter(activeExp),
-                            activeIso,
-                            uiState.liveAperture
-                        ),
-                        style = tabular(MaterialTheme.typography.labelSmall),
-                        color = c.textPrimary
-                    )
-                }
 
-                if (uiState.showHistogram) {
-                    MiniHistogramPill(
-                        bins = histogramBins,
-                        hazeState = hazeState
-                    )
-                }
-            }
-        }
+                    // 80ms shutter blink
+                    if (shutterBlink) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .background(Color.Black.copy(alpha = 0.55f))
+                        )
+                    }
 
-        // FLOATING BOTTOM AREA: Lens Switcher -> Collapsible Pro Drawer -> Shutter Row
-        Column(
-            modifier = Modifier
-                .align(Alignment.BottomCenter)
-                .fillMaxWidth()
-                .navigationBarsPadding()
-                .padding(horizontal = 12.dp, vertical = 8.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            // Range picker pill or processing overlay pill
-            val statusPillText = when {
-                uiState.processingState is ProcessingState.Capturing -> {
-                    val s = uiState.processingState
-                    if (s.isRaw) "Saving RAW ${s.current}/${s.total}…" else "Capturing ${s.current}/${s.total}…"
-                }
-                uiState.processingState is ProcessingState.Merging -> uiState.processingState.label
-                uiState.rangePickerStep == RangePickerStep.PICK_NEAR -> "Tap NEAR subject  ×"
-                uiState.rangePickerStep == RangePickerStep.PICK_FAR -> "Tap FAR subject  ×"
-                else -> null
-            }
-
-            AnimatedVisibility(visible = statusPillText != null, enter = fadeIn(), exit = fadeOut()) {
-                Row(
-                    modifier = Modifier
-                        .liquidGlass(RoundedCornerShape(50), isInnerLayer = false, hazeState = hazeState)
-                        .clickable(enabled = uiState.rangePickerStep != RangePickerStep.OFF) {
-                            onCancelRangePicker()
+                    // Top-center dark HUD pills (telemetry + mini histogram)
+                    Row(
+                        modifier = Modifier
+                            .align(Alignment.TopCenter)
+                            .padding(top = 10.dp),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        val activeExp = uiState.manualShutterNs ?: uiState.liveShutterNs
+                        val activeIso = uiState.manualIso ?: uiState.liveIso
+                        val isManualExp = uiState.manualIso != null || uiState.manualShutterNs != null
+                        Row(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(50))
+                                .background(c.hudBackdrop)
+                                .border(1.dp, c.hudText.copy(alpha = 0.20f), RoundedCornerShape(50))
+                                .padding(horizontal = 10.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp)
+                        ) {
+                            if (uiState.isBusy) {
+                                Icon(Icons.Rounded.Lock, contentDescription = null, tint = c.accent, modifier = Modifier.size(12.dp))
+                            } else if (isManualExp) {
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(4.dp))
+                                        .background(c.accent)
+                                        .padding(horizontal = 4.dp, vertical = 1.dp)
+                                ) {
+                                    Text("M", fontSize = 9.sp, fontWeight = FontWeight.Bold, color = c.onAccent)
+                                }
+                            }
+                            Text(
+                                text = String.format(
+                                    Locale.US,
+                                    "%s • ISO %d • f/%.2f",
+                                    formatShutter(activeExp),
+                                    activeIso,
+                                    uiState.liveAperture
+                                ),
+                                style = tabular(MaterialTheme.typography.labelSmall),
+                                color = c.hudText
+                            )
                         }
-                        .padding(horizontal = 14.dp, vertical = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    if (uiState.isBusy) {
-                        CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp, color = c.accent)
+
+                        if (uiState.showHistogram) {
+                            MiniHistogramPill(bins = histogramBins)
+                        }
                     }
-                    Text(
-                        text = statusPillText.orEmpty(),
-                        style = tabular(MaterialTheme.typography.labelMedium),
-                        fontWeight = FontWeight.SemiBold,
-                        color = c.textPrimary
-                    )
+
+                    // 2.5x Focus-Check Magnifier Loupe in top-right while dragging Near/Far sliders
+                    androidx.compose.animation.AnimatedVisibility(
+                        visible = isDraggingFocusSlider && !uiState.isBusy && loupeBitmap != null,
+                        enter = fadeIn(tween(100)),
+                        exit = fadeOut(tween(400)),
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .padding(top = 46.dp, end = 12.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(110.dp)
+                                .clip(CircleShape)
+                                .border(2.dp, c.accent, CircleShape)
+                                .background(Color.Black),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            loupeBitmap?.takeIf { !it.isRecycled }?.let { lb ->
+                                Image(
+                                    bitmap = lb.asImageBitmap(),
+                                    contentDescription = "2.5x focus magnifier",
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier.fillMaxSize()
+                                )
+                            }
+                            Canvas(modifier = Modifier.fillMaxSize()) {
+                                val center = Offset(size.width / 2f, size.height / 2f)
+                                drawLine(c.accent.copy(alpha = 0.85f), Offset(center.x - 10.dp.toPx(), center.y), Offset(center.x + 10.dp.toPx(), center.y), 1.5f)
+                                drawLine(c.accent.copy(alpha = 0.85f), Offset(center.x, center.y - 10.dp.toPx()), Offset(center.x, center.y + 10.dp.toPx()), 1.5f)
+                            }
+                            Box(
+                                modifier = Modifier
+                                    .align(Alignment.BottomCenter)
+                                    .padding(bottom = 6.dp)
+                                    .clip(RoundedCornerShape(50))
+                                    .background(c.hudBackdrop)
+                                    .padding(horizontal = 6.dp, vertical = 1.dp)
+                            ) {
+                                Text("2.5x", style = tabular(MaterialTheme.typography.labelSmall), color = c.hudText)
+                            }
+                        }
+                    }
+
+                    // Bottom-center inside viewfinder: Range picker / status pill & Lens switcher
+                    Column(
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .padding(bottom = 10.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        val statusPillText = when {
+                            uiState.processingState is ProcessingState.Capturing -> {
+                                val s = uiState.processingState
+                                if (s.isRaw) "Saving RAW ${s.current}/${s.total}…" else "Capturing ${s.current}/${s.total}…"
+                            }
+                            uiState.processingState is ProcessingState.Merging -> uiState.processingState.label
+                            uiState.rangePickerStep == RangePickerStep.PICK_NEAR -> "Tap NEAR subject  ×"
+                            uiState.rangePickerStep == RangePickerStep.PICK_FAR -> "Tap FAR subject  ×"
+                            else -> null
+                        }
+
+                        AnimatedVisibility(visible = statusPillText != null, enter = fadeIn(), exit = fadeOut()) {
+                            Row(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(50))
+                                    .background(c.hudBackdrop)
+                                    .border(1.dp, c.hudText.copy(alpha = 0.25f), RoundedCornerShape(50))
+                                    .clickable(enabled = uiState.rangePickerStep != RangePickerStep.OFF) {
+                                        onCancelRangePicker()
+                                    }
+                                    .padding(horizontal = 14.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                if (uiState.isBusy) {
+                                    CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp, color = c.accent)
+                                }
+                                Text(
+                                    text = statusPillText.orEmpty(),
+                                    style = tabular(MaterialTheme.typography.labelMedium),
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = c.hudText
+                                )
+                            }
+                        }
+
+                        if (uiState.availableModules.size > 1 && !uiState.isBusy) {
+                            AnimatedLensSwitcher(
+                                modules = uiState.availableModules,
+                                selectedKey = uiState.selectedModuleId,
+                                onSelect = {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    onSelectCameraModule(it)
+                                }
+                            )
+                        }
+                    }
+                } else {
+                    // Permission prompt inside bounded viewfinder
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        modifier = Modifier
+                            .align(Alignment.Center)
+                            .padding(24.dp)
+                            .clip(RoundedCornerShape(22.dp))
+                            .background(c.surfaceCard)
+                            .border(1.dp, c.surfaceBorder, RoundedCornerShape(22.dp))
+                            .padding(20.dp)
+                    ) {
+                        Icon(Icons.Rounded.NoPhotography, contentDescription = null, tint = c.accent, modifier = Modifier.size(40.dp))
+                        Spacer(modifier = Modifier.height(10.dp))
+                        Text("Camera Permission Needed", style = MaterialTheme.typography.titleMedium, color = c.textPrimary)
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Text(
+                            "Grant access so StackCam can capture focus & HDR stacks.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = c.textSecondary,
+                            textAlign = TextAlign.Center
+                        )
+                        Spacer(modifier = Modifier.height(14.dp))
+                        TactilePillButton(
+                            text = "Grant Camera Permission",
+                            isActive = true,
+                            height = 36.dp,
+                            onClick = onRequestCameraPermission
+                        )
+                    }
                 }
             }
 
-            // Floating Animated Lens Switcher Pill
-            if (uiState.availableModules.size > 1 && !uiState.isBusy) {
-                AnimatedLensSwitcher(
-                    modules = uiState.availableModules,
-                    selectedKey = uiState.selectedModuleId,
-                    hazeState = hazeState,
-                    onSelect = {
-                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                        onSelectCameraModule(it)
-                    }
-                )
-            }
-
-            // Collapsible Layered Liquid-Glass Pro Control Drawer
+            // 3. SOLID PRO CONTROL DRAWER (never overlaps viewfinder)
             CollapsibleProDrawer(
                 uiState = uiState,
-                hazeState = hazeState,
                 onCollapsedChange = onDrawerCollapsedChange,
                 onToggleRangePicker = onToggleRangePicker,
                 onNearDiopterChange = onNearDiopterChange,
@@ -741,19 +789,26 @@ fun StackCamScreen(
                 onManualShutterChange = onManualShutterChange
             )
 
-            // Bottom Shutter Row
+            // 4. BOTTOM SHUTTER ROW (on solid obsidianBg)
+            val captureProgress: Float? = (uiState.processingState as? ProcessingState.Capturing)?.let { s ->
+                if (s.total > 0) s.current.toFloat() / s.total.toFloat() else null
+            }
+
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 10.dp, vertical = 2.dp),
+                    .padding(horizontal = 12.dp, vertical = 2.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                // Left: Squircle gallery thumbnail
+                // Left: 52dp framed gallery thumbnail
                 Box(
                     modifier = Modifier
-                        .size(54.dp)
-                        .liquidGlass(RoundedCornerShape(14.dp), hazeState = hazeState)
+                        .size(52.dp)
+                        .shadow(4.dp, RoundedCornerShape(14.dp))
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(c.buttonSurface)
+                        .border(1.dp, c.surfaceBorder, RoundedCornerShape(14.dp))
                         .clickable(
                             enabled = (uiState.sessions.isNotEmpty() || uiState.lastSavedUri != null) && !uiState.isBusy,
                             onClick = onOpenSessionViewer
@@ -766,33 +821,30 @@ fun StackCamScreen(
                             bitmap = thumb.asImageBitmap(),
                             contentDescription = "Open session viewer",
                             contentScale = ContentScale.Crop,
-                            modifier = Modifier.fillMaxSize().clip(RoundedCornerShape(14.dp))
+                            modifier = Modifier.fillMaxSize()
                         )
                     } else {
                         Icon(Icons.Rounded.PhotoLibrary, contentDescription = "Gallery", tint = c.textSecondary, modifier = Modifier.size(22.dp))
                     }
                 }
 
-                // Center: Luminous accent shutter button with segmented progress arc ring
-                SegmentedShutterButton(
-                    enabled = hasCameraPermission && !uiState.isBusy,
-                    processingState = uiState.processingState,
+                // Center: Tactile Physical Shutter Button
+                PhysicalShutterButton(
+                    enabled = hasCameraPermission,
+                    isBusy = uiState.isBusy,
+                    captureProgress = captureProgress,
                     onClick = {
-                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                         shutterBlink = true
                         onShutterPressed()
                     }
                 )
 
-                // Right: Quick Theme circular split-swatch button
-                Box(
-                    modifier = Modifier
-                        .size(54.dp)
-                        .liquidGlass(CircleShape, hazeState = hazeState)
-                        .clickable { showQuickThemeSheet = true },
-                    contentAlignment = Alignment.Center
+                // Right: Tactile circular Theme switcher
+                TactileCircleButton(
+                    onClick = { showQuickThemeSheet = true },
+                    size = 52.dp
                 ) {
-                    SplitSwatchCircle(palette = uiState.selectedPalette, size = 28.dp, isActive = true)
+                    SplitCircleThemeIcon(color = c.accent, modifier = Modifier.size(22.dp))
                 }
             }
         }
@@ -802,52 +854,21 @@ fun StackCamScreen(
             modifier = Modifier
                 .align(Alignment.TopCenter)
                 .statusBarsPadding()
-                .padding(top = 98.dp)
+                .padding(top = 56.dp, start = 16.dp, end = 16.dp)
         )
     }
 }
 
 @Composable
-private fun GlassToggleChip(
-    label: String,
-    active: Boolean,
-    enabled: Boolean,
-    hazeState: HazeState,
-    onClick: () -> Unit
-) {
+private fun MiniHistogramPill(bins: FloatArray) {
     val c = LocalStackColors.current
     Box(
         modifier = Modifier
-            .alpha(if (enabled) 1f else 0.38f)
-            .then(
-                if (active) {
-                    Modifier.clip(RoundedCornerShape(50)).background(c.accent)
-                } else {
-                    Modifier.liquidGlass(RoundedCornerShape(50), isInnerLayer = true, hazeState = hazeState)
-                }
-            )
-            .clickable(enabled = enabled, onClick = onClick)
-            .padding(horizontal = 9.dp, vertical = 5.dp),
-        contentAlignment = Alignment.Center
-    ) {
-        Text(
-            text = label,
-            style = MaterialTheme.typography.labelSmall,
-            fontWeight = FontWeight.Bold,
-            color = if (active) c.onAccent else c.textPrimary,
-            maxLines = 1
-        )
-    }
-}
-
-@Composable
-private fun MiniHistogramPill(bins: FloatArray, hazeState: HazeState) {
-    val c = LocalStackColors.current
-    Box(
-        modifier = Modifier
-            .width(68.dp)
-            .height(24.dp)
-            .liquidGlass(RoundedCornerShape(50), isInnerLayer = true, hazeState = hazeState)
+            .width(64.dp)
+            .height(22.dp)
+            .clip(RoundedCornerShape(50))
+            .background(c.hudBackdrop)
+            .border(1.dp, c.hudText.copy(alpha = 0.20f), RoundedCornerShape(50))
             .padding(horizontal = 8.dp, vertical = 4.dp)
     ) {
         Canvas(modifier = Modifier.fillMaxSize()) {
@@ -860,7 +881,7 @@ private fun MiniHistogramPill(bins: FloatArray, hazeState: HazeState) {
             }
             path.lineTo(size.width, size.height)
             path.close()
-            drawPath(path, color = c.light.copy(alpha = 0.28f))
+            drawPath(path, color = c.hudText.copy(alpha = 0.25f))
             drawPath(path, color = c.accent, style = Stroke(width = 1.2.dp.toPx()))
         }
     }
@@ -870,7 +891,6 @@ private fun MiniHistogramPill(bins: FloatArray, hazeState: HazeState) {
 private fun AnimatedLensSwitcher(
     modules: List<CameraModule>,
     selectedKey: String?,
-    hazeState: HazeState,
     onSelect: (CameraModule) -> Unit
 ) {
     val c = LocalStackColors.current
@@ -884,14 +904,17 @@ private fun AnimatedLensSwitcher(
 
     Box(
         modifier = Modifier
-            .liquidGlass(RoundedCornerShape(50), hazeState = hazeState)
-            .padding(4.dp)
+            .clip(RoundedCornerShape(50))
+            .background(c.hudBackdrop)
+            .border(1.dp, c.hudText.copy(alpha = 0.22f), RoundedCornerShape(50))
+            .padding(3.dp)
     ) {
         Box(
             modifier = Modifier
                 .offset(x = thumbOffset)
                 .width(pillWidth)
-                .height(28.dp)
+                .height(26.dp)
+                .shadow(2.dp, RoundedCornerShape(50))
                 .clip(RoundedCornerShape(50))
                 .background(c.accent)
         )
@@ -901,7 +924,7 @@ private fun AnimatedLensSwitcher(
                 Box(
                     modifier = Modifier
                         .width(pillWidth)
-                        .height(28.dp)
+                        .height(26.dp)
                         .clip(RoundedCornerShape(50))
                         .clickable { if (!isSel) onSelect(mod) },
                     contentAlignment = Alignment.Center
@@ -910,7 +933,7 @@ private fun AnimatedLensSwitcher(
                         text = mod.label,
                         style = tabular(MaterialTheme.typography.labelSmall),
                         fontWeight = if (isSel) FontWeight.Bold else FontWeight.Medium,
-                        color = if (isSel) c.onAccent else c.textPrimary
+                        color = if (isSel) c.onAccent else c.hudText
                     )
                 }
             }
@@ -921,7 +944,6 @@ private fun AnimatedLensSwitcher(
 @Composable
 private fun CollapsibleProDrawer(
     uiState: StackUiState,
-    hazeState: HazeState,
     onCollapsedChange: (Boolean) -> Unit,
     onToggleRangePicker: () -> Unit,
     onNearDiopterChange: (Float) -> Unit,
@@ -935,7 +957,6 @@ private fun CollapsibleProDrawer(
     onManualShutterChange: (Long?) -> Unit
 ) {
     val c = LocalStackColors.current
-    val haptic = LocalHapticFeedback.current
     val enabled = !uiState.isBusy
     val maxDiopter = max(0.1f, uiState.minFocusDistance)
 
@@ -952,30 +973,31 @@ private fun CollapsibleProDrawer(
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .liquidGlass(RoundedCornerShape(28.dp), hazeState = hazeState)
+            .clip(RoundedCornerShape(22.dp))
+            .background(c.surfaceCard)
+            .border(1.dp, c.surfaceBorder, RoundedCornerShape(22.dp))
             .pointerInput(uiState.isDrawerCollapsed) {
                 detectVerticalDragGestures { _, dragAmount ->
                     if (dragAmount > 16f && !uiState.isDrawerCollapsed) onCollapsedChange(true)
                     if (dragAmount < -16f && uiState.isDrawerCollapsed) onCollapsedChange(false)
                 }
             }
-            .padding(horizontal = 12.dp, vertical = 8.dp),
-        verticalArrangement = Arrangement.spacedBy(7.dp)
+            .padding(12.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
-        // Drag handle
+        // Top drag handle
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .clickable { onCollapsedChange(!uiState.isDrawerCollapsed) }
-                .padding(vertical = 2.dp),
+                .clickable { onCollapsedChange(!uiState.isDrawerCollapsed) },
             contentAlignment = Alignment.Center
         ) {
             Box(
                 modifier = Modifier
-                    .width(38.dp)
+                    .width(36.dp)
                     .height(4.dp)
                     .clip(RoundedCornerShape(50))
-                    .background(c.light.copy(alpha = 0.42f))
+                    .background(c.textSecondary.copy(alpha = 0.35f))
             )
         }
 
@@ -988,12 +1010,12 @@ private fun CollapsibleProDrawer(
                 modifier = Modifier
                     .fillMaxWidth()
                     .clickable { onCollapsedChange(false) }
-                    .padding(bottom = 4.dp)
+                    .padding(vertical = 2.dp)
             )
             return@Column
         }
 
-        // Header row: Focus Range + solid accent Pick Range pill
+        // Row 1: Focus Range + Pick Range tactile pill
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
@@ -1001,199 +1023,112 @@ private fun CollapsibleProDrawer(
         ) {
             Text(
                 text = if (uiState.isFixedFocusLens) "Fixed Focus (HDR Only)" else "Focus Range",
-                style = MaterialTheme.typography.labelMedium,
+                style = MaterialTheme.typography.labelLarge,
                 fontWeight = FontWeight.SemiBold,
                 color = if (uiState.isFixedFocusLens) c.accent else c.textPrimary
             )
             val pickActive = uiState.rangePickerStep != RangePickerStep.OFF
-            Box(
-                modifier = Modifier
-                    .alpha(if (uiState.isFixedFocusLens) 0.4f else 1f)
-                    .clip(RoundedCornerShape(50))
-                    .background(if (pickActive) c.danger else c.accent)
-                    .clickable(enabled = enabled && !uiState.isFixedFocusLens) { onToggleRangePicker() }
-                    .padding(horizontal = 12.dp, vertical = 4.dp)
-            ) {
-                Text(
-                    text = if (pickActive) "Cancel Pick" else "Pick Range",
-                    style = MaterialTheme.typography.labelSmall,
-                    fontWeight = FontWeight.Bold,
-                    color = if (pickActive) Color.White else c.onAccent
-                )
-            }
-        }
-
-        // Inner Card 1: Dual-Thumb Focus Range Bar
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .liquidGlass(RoundedCornerShape(16.dp), isInnerLayer = true)
-                .padding(horizontal = 12.dp, vertical = 7.dp),
-            verticalArrangement = Arrangement.spacedBy(2.dp)
-        ) {
-            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                Text(
-                    text = String.format(Locale.US, "%.1f D (%s)", uiState.nearDiopter, formatDistance(uiState.nearDiopter)),
-                    style = tabular(MaterialTheme.typography.labelSmall),
-                    color = c.textPrimary,
-                    fontWeight = FontWeight.Medium
-                )
-                Text(
-                    text = String.format(Locale.US, "%.1f D (%s)", uiState.farDiopter, formatDistance(uiState.farDiopter)),
-                    style = tabular(MaterialTheme.typography.labelSmall),
-                    color = c.textSecondary
-                )
-            }
-            val lo = min(uiState.farDiopter, uiState.nearDiopter).coerceIn(0f, maxDiopter)
-            val hi = max(uiState.farDiopter, uiState.nearDiopter).coerceIn(0f, maxDiopter)
-            Box(modifier = Modifier.fillMaxWidth().height(30.dp), contentAlignment = Alignment.Center) {
-                // Fine engraved vernier ticks
-                Canvas(modifier = Modifier.fillMaxWidth().height(10.dp)) {
-                    val ticks = 24
-                    for (i in 0..ticks) {
-                        val x = size.width * (i.toFloat() / ticks)
-                        val h = if (i % 6 == 0) size.height else size.height * 0.45f
-                        drawLine(c.light.copy(alpha = 0.25f), Offset(x, size.height - h), Offset(x, size.height), 1f)
-                    }
-                }
-                RangeSlider(
-                    value = lo..hi,
-                    onValueChange = { range ->
-                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                        onFocusDragStateChange(true)
-                        onFarDiopterChange(range.start)
-                        onNearDiopterChange(range.endInclusive)
-                    },
-                    onValueChangeFinished = { onFocusDragStateChange(false) },
-                    valueRange = 0f..maxDiopter,
-                    enabled = enabled && !uiState.isFixedFocusLens,
-                    colors = SliderDefaults.colors(
-                        thumbColor = c.accent,
-                        activeTrackColor = c.accent,
-                        inactiveTrackColor = c.light.copy(alpha = 0.16f)
-                    )
-                )
-            }
-        }
-
-        // Inner Card 2: Frames Row
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .liquidGlass(RoundedCornerShape(16.dp), isInnerLayer = true)
-                .padding(horizontal = 12.dp, vertical = 4.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Text("Frames", style = MaterialTheme.typography.labelMedium, color = c.textPrimary)
-            Spacer(modifier = Modifier.width(6.dp))
-            val autoN = uiState.recommendedFocusFrameCount
-            Box(
-                modifier = Modifier
-                    .clip(RoundedCornerShape(50))
-                    .background(if (uiState.focusFrameCount == autoN) c.accent else c.glassInnerFill)
-                    .clickable(enabled = enabled && !uiState.isFixedFocusLens) { onFocusFrameCountChange(autoN) }
-                    .padding(horizontal = 7.dp, vertical = 2.dp)
-            ) {
-                Text(
-                    text = "Auto ($autoN)",
-                    style = tabular(MaterialTheme.typography.labelSmall),
-                    fontWeight = FontWeight.SemiBold,
-                    color = if (uiState.focusFrameCount == autoN) c.onAccent else c.textSecondary
-                )
-            }
-            Slider(
-                value = uiState.focusFrameCount.toFloat(),
-                onValueChange = {
-                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                    onFocusFrameCountChange(it.roundToInt())
-                },
-                valueRange = 3f..15f,
-                steps = 11,
-                enabled = enabled,
-                modifier = Modifier.weight(1f).height(28.dp).padding(horizontal = 6.dp),
-                colors = SliderDefaults.colors(
-                    thumbColor = c.accent,
-                    activeTrackColor = c.accent,
-                    inactiveTrackColor = c.light.copy(alpha = 0.18f),
-                    activeTickColor = c.onAccent,
-                    inactiveTickColor = c.light.copy(alpha = 0.3f)
-                )
-            )
-            Text(
-                text = "${uiState.focusFrameCount}",
-                style = tabular(MaterialTheme.typography.labelMedium),
-                fontWeight = FontWeight.Bold,
-                color = c.textPrimary,
-                modifier = Modifier.width(24.dp),
-                textAlign = TextAlign.End
+            TactilePillButton(
+                text = if (pickActive) "Cancel Pick" else "Pick Range",
+                isActive = !pickActive,
+                enabled = enabled && !uiState.isFixedFocusLens,
+                height = 28.dp,
+                fontSize = 11.sp,
+                onClick = onToggleRangePicker
             )
         }
 
-        // Inner Card 3: Exposure (ISO / Shutter) & HDR + Inline Vernier Scrubber
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .liquidGlass(RoundedCornerShape(16.dp), isInnerLayer = true)
-                .padding(horizontal = 12.dp, vertical = 6.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp)
-        ) {
+        // Row 2: Knurled Focus Range Slider
+        KnurledFocusRangeSlider(
+            nearDiopter = uiState.nearDiopter,
+            farDiopter = uiState.farDiopter,
+            maxDiopter = maxDiopter,
+            enabled = enabled && !uiState.isFixedFocusLens,
+            onNearChange = onNearDiopterChange,
+            onFarChange = onFarDiopterChange,
+            onDragStateChange = onFocusDragStateChange
+        )
+
+        // Row 3: Dotted Frames Slider
+        DottedFramesSlider(
+            frameCount = uiState.focusFrameCount,
+            recommendedCount = uiState.recommendedFocusFrameCount,
+            enabled = enabled && !uiState.isFixedFocusLens,
+            onFrameCountChange = onFocusFrameCountChange,
+            onAutoClick = { onFocusFrameCountChange(uiState.recommendedFocusFrameCount) }
+        )
+
+        // Row 4: ISO / Shutter pills (left) + HDR TactileSwitch (right)
+        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-                    val isoManual = uiState.manualIso != null
-                    val isoLabel = if (isoManual) "ISO ${uiState.manualIso}" else "ISO A"
-                    ExposurePill(
-                        label = isoLabel,
-                        highlighted = isoManual || uiState.activeExposureControl == ExposureControl.ISO,
-                        enabled = enabled && uiState.supportsManualControl
-                    ) { onToggleExposureControl(ExposureControl.ISO) }
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    val isoLabel = if (uiState.manualIso != null) "ISO ${uiState.manualIso}" else "ISO A"
+                    TactilePillButton(
+                        text = isoLabel,
+                        isActive = uiState.manualIso != null || uiState.activeExposureControl == ExposureControl.ISO,
+                        enabled = enabled && uiState.supportsManualControl,
+                        height = 28.dp,
+                        fontSize = 11.sp,
+                        onClick = { onToggleExposureControl(ExposureControl.ISO) }
+                    )
 
-                    val shutterManual = uiState.manualShutterNs != null
-                    val shutterLabel = if (shutterManual) formatShutter(uiState.manualShutterNs!!) else "S Auto"
-                    ExposurePill(
-                        label = shutterLabel,
-                        highlighted = shutterManual || uiState.activeExposureControl == ExposureControl.SHUTTER,
-                        enabled = enabled && uiState.supportsManualControl
-                    ) { onToggleExposureControl(ExposureControl.SHUTTER) }
+                    val shutterLabel = if (uiState.manualShutterNs != null) formatShutter(uiState.manualShutterNs) else "S Auto"
+                    TactilePillButton(
+                        text = shutterLabel,
+                        isActive = uiState.manualShutterNs != null || uiState.activeExposureControl == ExposureControl.SHUTTER,
+                        enabled = enabled && uiState.supportsManualControl,
+                        height = 28.dp,
+                        fontSize = 11.sp,
+                        onClick = { onToggleExposureControl(ExposureControl.SHUTTER) }
+                    )
                 }
 
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text("HDR", style = MaterialTheme.typography.labelMedium, color = c.textPrimary)
-                    Switch(
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = "HDR",
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.Medium,
+                        color = c.textPrimary
+                    )
+                    TactileSwitch(
                         checked = uiState.isHdrEnabled,
                         onCheckedChange = onHdrEnabledChange,
-                        enabled = enabled,
-                        colors = SwitchDefaults.colors(
-                            checkedThumbColor = c.onAccent,
-                            checkedTrackColor = c.accent,
-                            uncheckedThumbColor = c.light,
-                            uncheckedTrackColor = c.glassInnerFill
-                        )
+                        enabled = enabled
                     )
                 }
             }
 
+            // Expandable inline ISO / Shutter tactile stop row
             AnimatedVisibility(visible = uiState.activeExposureControl != ExposureControl.NONE) {
                 val isIso = uiState.activeExposureControl == ExposureControl.ISO
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(c.surfaceInner)
+                        .border(1.dp, c.surfaceBorder, RoundedCornerShape(12.dp))
+                        .padding(horizontal = 8.dp, vertical = 6.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    Box(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(50))
-                            .background(c.glassInnerFill)
-                            .clickable {
-                                if (isIso) onManualIsoChange(null) else onManualShutterChange(null)
-                            }
-                            .padding(horizontal = 8.dp, vertical = 4.dp)
-                    ) {
-                        Text("Auto", style = MaterialTheme.typography.labelSmall, color = c.textPrimary, fontWeight = FontWeight.SemiBold)
-                    }
+                    TactilePillButton(
+                        text = "Auto",
+                        isActive = if (isIso) uiState.manualIso == null else uiState.manualShutterNs == null,
+                        height = 26.dp,
+                        fontSize = 11.sp,
+                        contentPadding = PaddingValues(horizontal = 9.dp),
+                        onClick = { if (isIso) onManualIsoChange(null) else onManualShutterChange(null) }
+                    )
                     Row(
                         modifier = Modifier
                             .weight(1f)
@@ -1202,60 +1137,41 @@ private fun CollapsibleProDrawer(
                     ) {
                         if (isIso) {
                             STANDARD_ISO_STOPS.filter { it in uiState.minIso..uiState.maxIso }.forEach { iso ->
-                                val sel = uiState.manualIso == iso
-                                Box(
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(8.dp))
-                                        .background(if (sel) c.accent else c.glassInnerFill)
-                                        .clickable {
-                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                            onManualIsoChange(iso)
-                                        }
-                                        .padding(horizontal = 8.dp, vertical = 4.dp)
-                                ) {
-                                    Text(
-                                        text = "$iso",
-                                        style = tabular(MaterialTheme.typography.labelSmall),
-                                        color = if (sel) c.onAccent else c.textPrimary,
-                                        fontWeight = if (sel) FontWeight.Bold else FontWeight.Normal
-                                    )
-                                }
+                                TactilePillButton(
+                                    text = "$iso",
+                                    isActive = uiState.manualIso == iso,
+                                    height = 26.dp,
+                                    fontSize = 11.sp,
+                                    contentPadding = PaddingValues(horizontal = 9.dp),
+                                    onClick = { onManualIsoChange(iso) }
+                                )
                             }
                         } else {
                             STANDARD_SHUTTER_NS.filter { it in uiState.minShutterNs..uiState.maxShutterNs }.forEach { ns ->
-                                val sel = uiState.manualShutterNs == ns
                                 val safe50 = ns in FLICKER_SAFE_50HZ
-                                Box(
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(8.dp))
-                                        .background(if (sel) c.accent else c.glassInnerFill)
-                                        .border(
-                                            width = if (safe50 && !sel) 1.dp else 0.dp,
-                                            color = if (safe50 && !sel) c.accent.copy(alpha = 0.55f) else Color.Transparent,
-                                            shape = RoundedCornerShape(8.dp)
-                                        )
-                                        .clickable {
-                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                            onManualShutterChange(ns)
-                                        }
-                                        .padding(horizontal = 8.dp, vertical = 4.dp)
-                                ) {
-                                    Text(
-                                        text = formatShutter(ns),
-                                        style = tabular(MaterialTheme.typography.labelSmall),
-                                        color = if (sel) c.onAccent else c.textPrimary,
-                                        fontWeight = if (sel || safe50) FontWeight.Bold else FontWeight.Normal
-                                    )
-                                }
+                                TactilePillButton(
+                                    text = if (safe50) "${formatShutter(ns)}•" else formatShutter(ns),
+                                    isActive = uiState.manualShutterNs == ns,
+                                    height = 26.dp,
+                                    fontSize = 11.sp,
+                                    contentPadding = PaddingValues(horizontal = 9.dp),
+                                    onClick = { onManualShutterChange(ns) }
+                                )
                             }
                         }
                     }
                 }
             }
 
+            // Expandable compact EV Step slider when HDR is ON
             AnimatedVisibility(visible = uiState.isHdrEnabled) {
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(c.surfaceInner)
+                        .border(1.dp, c.surfaceBorder, RoundedCornerShape(12.dp))
+                        .padding(horizontal = 10.dp, vertical = 4.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text("EV Step", style = MaterialTheme.typography.labelSmall, color = c.textSecondary)
@@ -1265,11 +1181,14 @@ private fun CollapsibleProDrawer(
                         valueRange = 0.5f..3.0f,
                         steps = 4,
                         enabled = enabled,
-                        modifier = Modifier.weight(1f).height(26.dp).padding(horizontal = 8.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(26.dp)
+                            .padding(horizontal = 8.dp),
                         colors = SliderDefaults.colors(
                             thumbColor = c.accent,
                             activeTrackColor = c.accent,
-                            inactiveTrackColor = c.light.copy(alpha = 0.16f)
+                            inactiveTrackColor = c.trackWell
                         )
                     )
                     Text(
@@ -1284,93 +1203,6 @@ private fun CollapsibleProDrawer(
 }
 
 @Composable
-private fun ExposurePill(
-    label: String,
-    highlighted: Boolean,
-    enabled: Boolean,
-    onClick: () -> Unit
-) {
-    val c = LocalStackColors.current
-    Box(
-        modifier = Modifier
-            .alpha(if (enabled) 1f else 0.4f)
-            .clip(RoundedCornerShape(50))
-            .background(if (highlighted) c.accent else c.glassInnerFill)
-            .clickable(enabled = enabled, onClick = onClick)
-            .padding(horizontal = 10.dp, vertical = 5.dp)
-    ) {
-        Text(
-            text = label,
-            style = tabular(MaterialTheme.typography.labelSmall),
-            fontWeight = FontWeight.Bold,
-            color = if (highlighted) c.onAccent else c.textPrimary
-        )
-    }
-}
-
-@Composable
-private fun SegmentedShutterButton(
-    enabled: Boolean,
-    processingState: ProcessingState,
-    onClick: () -> Unit
-) {
-    val c = LocalStackColors.current
-    val infinite = rememberInfiniteTransition(label = "mergePulse")
-    val pulseAlpha by infinite.animateFloat(
-        initialValue = 0.35f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(tween(700)),
-        label = "pulseAlpha"
-    )
-
-    Box(
-        modifier = Modifier
-            .size(78.dp)
-            .clip(CircleShape)
-            .clickable(enabled = enabled, onClick = onClick),
-        contentAlignment = Alignment.Center
-    ) {
-        Canvas(modifier = Modifier.fillMaxSize()) {
-            val stroke = 3.5.dp.toPx()
-            when (processingState) {
-                is ProcessingState.Capturing -> {
-                    val total = max(1, processingState.total)
-                    val sweep = 360f / total
-                    for (i in 0 until total) {
-                        val filled = i < processingState.current
-                        drawArc(
-                            color = if (filled) c.accent else c.light.copy(alpha = 0.22f),
-                            startAngle = -90f + i * sweep + 2f,
-                            sweepAngle = (sweep - 4f).coerceAtLeast(1f),
-                            useCenter = false,
-                            style = Stroke(width = stroke, cap = StrokeCap.Round)
-                        )
-                    }
-                }
-                is ProcessingState.Merging -> {
-                    drawCircle(
-                        color = c.accent.copy(alpha = pulseAlpha),
-                        style = Stroke(width = stroke)
-                    )
-                }
-                else -> {
-                    drawCircle(
-                        color = c.light.copy(alpha = 0.65f),
-                        style = Stroke(width = 2.5.dp.toPx())
-                    )
-                }
-            }
-        }
-        Box(
-            modifier = Modifier
-                .size(62.dp)
-                .clip(CircleShape)
-                .background(if (enabled) c.accent else c.glassInnerFill)
-        )
-    }
-}
-
-@Composable
 fun SplitSwatchCircle(palette: StackCamPalette, size: Dp, isActive: Boolean) {
     val c = LocalStackColors.current
     Canvas(
@@ -1379,7 +1211,7 @@ fun SplitSwatchCircle(palette: StackCamPalette, size: Dp, isActive: Boolean) {
             .clip(CircleShape)
             .then(
                 if (isActive) Modifier.border(2.dp, c.accent, CircleShape)
-                else Modifier.border(1.dp, c.light.copy(alpha = 0.25f), CircleShape)
+                else Modifier.border(1.dp, c.surfaceBorder, CircleShape)
             )
     ) {
         drawArc(color = Color(palette.deepHex), startAngle = 90f, sweepAngle = 180f, useCenter = true)
@@ -1388,15 +1220,11 @@ fun SplitSwatchCircle(palette: StackCamPalette, size: Dp, isActive: Boolean) {
 }
 
 @Composable
-private fun GlassDialog(onDismiss: () -> Unit, content: @Composable () -> Unit) {
+private fun SolidDialog(onDismiss: () -> Unit, content: @Composable () -> Unit) {
     Dialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false)
     ) {
-        val window = (LocalView.current.parent as? DialogWindowProvider)?.window
-        LaunchedEffect(window) {
-            applyOriginOsWindowBlur(window)
-        }
         Box(
             modifier = Modifier
                 .fillMaxWidth()
@@ -1415,13 +1243,15 @@ private fun QuickThemeSheet(
     onDismiss: () -> Unit
 ) {
     val c = LocalStackColors.current
-    GlassDialog(onDismiss = onDismiss) {
+    SolidDialog(onDismiss = onDismiss) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .liquidGlass(RoundedCornerShape(28.dp))
+                .clip(RoundedCornerShape(22.dp))
+                .background(c.surfaceCard)
+                .border(1.dp, c.surfaceBorder, RoundedCornerShape(22.dp))
                 .padding(18.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
+            verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             Text(
                 text = "App Theme",
@@ -1434,10 +1264,11 @@ private fun QuickThemeSheet(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .liquidGlass(RoundedCornerShape(14.dp), isInnerLayer = true)
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(c.surfaceInner)
                         .border(
-                            width = if (isSel) 1.5.dp else 0.dp,
-                            color = if (isSel) c.accent else Color.Transparent,
+                            width = if (isSel) 1.5.dp else 1.dp,
+                            color = if (isSel) c.accent else c.surfaceBorder,
                             shape = RoundedCornerShape(14.dp)
                         )
                         .clickable { onSelect(pal) }
@@ -1475,17 +1306,24 @@ private fun SettingsCalibrationDialog(
     val info = uiState.calibrationInfo
     var crashSummary by remember { mutableStateOf(CrashLogger.getLatestCrashSummary(ctx)) }
 
-    GlassDialog(onDismiss = onDismiss) {
+    SolidDialog(onDismiss = onDismiss) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .liquidGlass(RoundedCornerShape(28.dp))
+                .clip(RoundedCornerShape(22.dp))
+                .background(c.surfaceCard)
+                .border(1.dp, c.surfaceBorder, RoundedCornerShape(22.dp))
                 .verticalScroll(rememberScrollState())
                 .padding(18.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             Column {
-                Text("Settings & Calibration", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold, color = c.textPrimary)
+                Text(
+                    "Settings & Calibration",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold,
+                    color = c.textPrimary
+                )
                 if (uiState.sensorProfileBadge.isNotBlank()) {
                     Text(uiState.sensorProfileBadge, style = MaterialTheme.typography.labelSmall, color = c.accent)
                 }
@@ -1495,11 +1333,13 @@ private fun SettingsCalibrationDialog(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .liquidGlass(RoundedCornerShape(16.dp), isInnerLayer = true)
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(c.surfaceInner)
+                    .border(1.dp, c.surfaceBorder, RoundedCornerShape(14.dp))
                     .padding(12.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Text("App Theme", style = MaterialTheme.typography.labelLarge, color = c.textPrimary)
+                Text("App Theme (follows System Day/Night)", style = MaterialTheme.typography.labelLarge, color = c.textPrimary)
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween
@@ -1522,9 +1362,11 @@ private fun SettingsCalibrationDialog(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .liquidGlass(RoundedCornerShape(16.dp), isInnerLayer = true)
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(c.surfaceInner)
+                    .border(1.dp, c.surfaceBorder, RoundedCornerShape(14.dp))
                     .padding(12.dp),
-                verticalArrangement = Arrangement.spacedBy(4.dp)
+                verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 Text("Viewfinder HUD", style = MaterialTheme.typography.labelLarge, color = c.textPrimary)
                 HudToggleRow("Rule-of-thirds grid", uiState.showGrid, onToggleGrid)
@@ -1536,7 +1378,9 @@ private fun SettingsCalibrationDialog(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .liquidGlass(RoundedCornerShape(16.dp), isInnerLayer = true)
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(c.surfaceInner)
+                    .border(1.dp, c.surfaceBorder, RoundedCornerShape(14.dp))
                     .padding(12.dp),
                 verticalArrangement = Arrangement.spacedBy(5.dp)
             ) {
@@ -1552,15 +1396,13 @@ private fun SettingsCalibrationDialog(
                 if (uiState.hasDarkFrame) {
                     HudToggleRow("Dark-frame subtract (HDR)", uiState.useDarkFrameSubtraction, onToggleDarkFrameSubtraction)
                 }
-                Button(
-                    onClick = onCaptureDarkFrame,
-                    colors = ButtonDefaults.buttonColors(containerColor = c.accent, contentColor = c.onAccent),
-                    shape = RoundedCornerShape(50),
-                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
-                    modifier = Modifier.padding(top = 4.dp)
-                ) {
-                    Text("Capture Dark Frame", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-                }
+                Spacer(modifier = Modifier.height(2.dp))
+                TactilePillButton(
+                    text = "Capture Dark Frame",
+                    isActive = true,
+                    height = 32.dp,
+                    onClick = onCaptureDarkFrame
+                )
             }
 
             // Camera IDs Diagnostics
@@ -1568,7 +1410,9 @@ private fun SettingsCalibrationDialog(
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .liquidGlass(RoundedCornerShape(16.dp), isInnerLayer = true)
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(c.surfaceInner)
+                        .border(1.dp, c.surfaceBorder, RoundedCornerShape(14.dp))
                         .padding(12.dp),
                     verticalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
@@ -1593,7 +1437,9 @@ private fun SettingsCalibrationDialog(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .liquidGlass(RoundedCornerShape(16.dp), isInnerLayer = true)
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(c.surfaceInner)
+                    .border(1.dp, c.surfaceBorder, RoundedCornerShape(14.dp))
                     .padding(12.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
@@ -1624,9 +1470,12 @@ private fun SettingsCalibrationDialog(
             }
 
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                TextButton(onClick = onDismiss) {
-                    Text("Close", color = c.accent, fontWeight = FontWeight.Bold)
-                }
+                TactilePillButton(
+                    text = "Close",
+                    isActive = false,
+                    height = 32.dp,
+                    onClick = onDismiss
+                )
             }
         }
     }
@@ -1641,16 +1490,7 @@ private fun HudToggleRow(label: String, checked: Boolean, onChange: (Boolean) ->
         horizontalArrangement = Arrangement.SpaceBetween
     ) {
         Text(label, style = MaterialTheme.typography.bodySmall, color = c.textPrimary)
-        Switch(
-            checked = checked,
-            onCheckedChange = onChange,
-            colors = SwitchDefaults.colors(
-                checkedThumbColor = c.onAccent,
-                checkedTrackColor = c.accent,
-                uncheckedThumbColor = c.light,
-                uncheckedTrackColor = c.glassInnerFill
-            )
-        )
+        TactileSwitch(checked = checked, onCheckedChange = onChange)
     }
 }
 

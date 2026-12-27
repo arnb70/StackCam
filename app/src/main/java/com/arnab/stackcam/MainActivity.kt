@@ -121,6 +121,7 @@ class MainActivity : ComponentActivity() {
                             cameraManager.closeCamera()
                         },
                         onToggleRaw = { viewModel.toggleRaw(cameraManager) },
+                        onCycleFlashMode = { viewModel.cycleFlashMode(cameraManager) },
                         onToggleAiMerge = viewModel::toggleAiMerge,
                         onToggleFocusPeaking = { viewModel.toggleFocusPeaking(cameraManager) },
                         onToggleRangePicker = viewModel::toggleRangePicker,
@@ -187,6 +188,7 @@ class MainActivity : ComponentActivity() {
             minFocusDistance = cameraManager.minFocusDistance,
             supportsManualControl = cameraManager.supportsManualControl,
             supportsRaw = cameraManager.supportsRaw,
+            supportsFlash = cameraManager.supportsFlash,
             nativeEngineReady = NativeStacker.ensureLoaded(),
             calibrationInfo = cameraManager.calibrationInfo,
             imuSensorStatus = cameraManager.imuSensorDescription,

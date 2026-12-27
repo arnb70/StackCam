@@ -1,13 +1,19 @@
 package com.arnab.stackcam.ui.theme
 
+import android.app.Activity
 import android.content.Context
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.darkColorScheme
+import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.platform.LocalView
+import androidx.core.view.WindowCompat
 
 enum class StackCamPalette(
     val id: String,
@@ -46,70 +52,112 @@ enum class StackCamPalette(
 }
 
 data class StackColors(
-    val palette: StackCamPalette,
+    val isDark: Boolean,
     val deep: Color,
     val light: Color,
     val obsidianBg: Color,
-    val glassOuterFill: Color,
-    val glassInnerFill: Color,
-    val glassRimTopLeft: Color,
-    val glassRimBottomRight: Color,
+    val surfaceCard: Color,
+    val surfaceInner: Color,
+    val trackWell: Color,
+    val buttonSurface: Color,
     val accent: Color,
     val onAccent: Color,
     val textPrimary: Color,
     val textSecondary: Color,
+    val surfaceBorder: Color,
+    val hudBackdrop: Color,
+    val hudText: Color,
     val danger: Color = Color(0xFFFF6B6B)
 )
 
-fun stackColorsFor(palette: StackCamPalette): StackColors {
+fun buildStackColors(palette: StackCamPalette, isDark: Boolean): StackColors {
     val deep = Color(palette.deepHex)
     val light = Color(palette.lightHex)
-    return StackColors(
-        palette = palette,
-        deep = deep,
-        light = light,
-        obsidianBg = lerp(Color(0xFF080A09), deep, if (palette.useDeepAsAccent) 0.22f else 0.36f),
-        glassOuterFill = lerp(Color(0xFF101513), deep, 0.55f).copy(alpha = 0.62f),
-        glassInnerFill = lerp(deep, light, 0.14f).copy(alpha = 0.34f),
-        glassRimTopLeft = light.copy(alpha = 0.52f),
-        glassRimBottomRight = light.copy(alpha = 0.12f),
-        accent = if (palette.useDeepAsAccent) deep else light,
-        onAccent = if (palette.useDeepAsAccent) light else deep,
-        textPrimary = light,
-        textSecondary = light.copy(alpha = 0.72f),
-        danger = Color(0xFFFF6B6B)
-    )
+    return if (isDark) {
+        StackColors(
+            isDark = true,
+            deep = deep,
+            light = light,
+            obsidianBg = lerp(Color(0xFF060E0B), deep, if (palette.useDeepAsAccent) 0.22f else 0.32f),
+            surfaceCard = lerp(Color(0xFF0B1813), deep, if (palette.useDeepAsAccent) 0.30f else 0.56f),
+            surfaceInner = lerp(Color(0xFF07110E), deep, if (palette.useDeepAsAccent) 0.20f else 0.40f),
+            trackWell = lerp(Color(0xFF040A08), deep, 0.22f),
+            buttonSurface = lerp(Color(0xFF12231D), deep, if (palette.useDeepAsAccent) 0.36f else 0.72f),
+            accent = if (palette.useDeepAsAccent) deep else light,
+            onAccent = if (palette.useDeepAsAccent) light else deep,
+            textPrimary = light,
+            textSecondary = light.copy(alpha = 0.68f),
+            surfaceBorder = light.copy(alpha = 0.14f),
+            hudBackdrop = Color(0xCC0A1612),
+            hudText = light
+        )
+    } else {
+        StackColors(
+            isDark = false,
+            deep = deep,
+            light = light,
+            obsidianBg = lerp(Color(0xFFF5F7F2), light, 0.72f),
+            surfaceCard = lerp(Color.White, light, 0.42f),
+            surfaceInner = lerp(light, deep, 0.08f),
+            trackWell = lerp(light, deep, 0.18f),
+            buttonSurface = lerp(Color.White, light, 0.22f),
+            accent = deep,
+            onAccent = light,
+            textPrimary = deep,
+            textSecondary = deep.copy(alpha = 0.68f),
+            surfaceBorder = deep.copy(alpha = 0.16f),
+            hudBackdrop = Color(0xCC0A1612),
+            hudText = light
+        )
+    }
 }
 
-val LocalStackColors = staticCompositionLocalOf { stackColorsFor(StackCamPalette.FOREST_LEAF) }
+val LocalStackColors = staticCompositionLocalOf {
+    buildStackColors(StackCamPalette.FOREST_LEAF, isDark = true)
+}
 
 @Composable
 fun StackCamTheme(
     palette: StackCamPalette = StackCamPalette.FOREST_LEAF,
     content: @Composable () -> Unit
 ) {
-    val c = stackColorsFor(palette)
-    val colorScheme = darkColorScheme(
-        primary = c.accent,
-        onPrimary = c.onAccent,
-        primaryContainer = c.glassInnerFill,
-        onPrimaryContainer = c.textPrimary,
-        secondary = c.accent,
-        onSecondary = c.onAccent,
-        background = c.obsidianBg,
-        onBackground = c.textPrimary,
-        surface = c.glassOuterFill,
-        onSurface = c.textPrimary,
-        surfaceVariant = c.glassInnerFill,
-        onSurfaceVariant = c.textSecondary,
-        error = c.danger,
-        onError = Color(0xFF1A0606)
-    )
+    val isDark = isSystemInDarkTheme()
+    val colors = buildStackColors(palette, isDark)
+    val view = LocalView.current
+    if (!view.isInEditMode) {
+        SideEffect {
+            val window = (view.context as? Activity)?.window ?: return@SideEffect
+            val controller = WindowCompat.getInsetsController(window, view)
+            controller.isAppearanceLightStatusBars = !isDark
+            controller.isAppearanceLightNavigationBars = !isDark
+        }
+    }
 
-    CompositionLocalProvider(LocalStackColors provides c) {
-        MaterialTheme(
-            colorScheme = colorScheme,
-            content = content
+    val colorScheme = if (isDark) {
+        darkColorScheme(
+            primary = colors.accent,
+            onPrimary = colors.onAccent,
+            background = colors.obsidianBg,
+            onBackground = colors.textPrimary,
+            surface = colors.surfaceCard,
+            onSurface = colors.textPrimary,
+            surfaceVariant = colors.surfaceInner,
+            onSurfaceVariant = colors.textSecondary
         )
+    } else {
+        lightColorScheme(
+            primary = colors.accent,
+            onPrimary = colors.onAccent,
+            background = colors.obsidianBg,
+            onBackground = colors.textPrimary,
+            surface = colors.surfaceCard,
+            onSurface = colors.textPrimary,
+            surfaceVariant = colors.surfaceInner,
+            onSurfaceVariant = colors.textSecondary
+        )
+    }
+
+    CompositionLocalProvider(LocalStackColors provides colors) {
+        MaterialTheme(colorScheme = colorScheme, content = content)
     }
 }

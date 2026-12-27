@@ -56,6 +56,12 @@ import kotlin.math.pow
 import kotlin.math.roundToInt
 import kotlin.math.roundToLong
 
+enum class FlashMode {
+    OFF,
+    TORCH,
+    AUTO
+}
+
 data class CameraModule(
     val id: String,
     val physicalId: String?,
@@ -276,6 +282,11 @@ class Camera2BracketingManager(private val context: Context) {
     var supportsManualControl: Boolean = false
         private set
     var supportsRaw: Boolean = false
+        private set
+    var supportsFlash: Boolean = false
+        private set
+    @Volatile
+    var flashMode: FlashMode = FlashMode.OFF
         private set
     var supportsLensShadingMap: Boolean = false
         private set
@@ -589,6 +600,8 @@ class Camera2BracketingManager(private val context: Context) {
         hardwareLevel = module.hardwareLevel
         supportsManualControl = module.supportsManualControl
         supportsRaw = module.supportsRaw
+        supportsFlash = chars.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
+        if (!supportsFlash) flashMode = FlashMode.OFF
         minFocusDistance = module.minFocusDistance
         rawSize = null
 
@@ -1066,6 +1079,7 @@ class Camera2BracketingManager(private val context: Context) {
 
         latestPreviewResult = null
         pendingAfLockCallback = null
+        flashMode = FlashMode.OFF
         lensSettledDeferred?.cancel()
         lensSettledDeferred = null
         imuTracker.stop()
@@ -1075,6 +1089,44 @@ class Camera2BracketingManager(private val context: Context) {
         ioExecutor?.shutdown()
         ioExecutor = null
         stopBackgroundThread()
+    }
+
+    fun setFlashMode(mode: FlashMode) {
+        flashMode = if (supportsFlash) mode else FlashMode.OFF
+        if (!isCapturing.get()) {
+            submitAutoPreviewRequest()
+        }
+    }
+
+    private fun applyFlashMode(
+        builder: CaptureRequest.Builder,
+        isMultiFrameFocus: Boolean = false
+    ) {
+        if (!supportsFlash || flashMode == FlashMode.OFF) {
+            builder.set(CaptureRequest.FLASH_MODE, CaptureRequest.FLASH_MODE_OFF)
+            return
+        }
+        when (flashMode) {
+            FlashMode.TORCH -> {
+                builder.set(CaptureRequest.FLASH_MODE, CaptureRequest.FLASH_MODE_TORCH)
+            }
+            FlashMode.AUTO -> {
+                if (isMultiFrameFocus) {
+                    builder.set(CaptureRequest.FLASH_MODE, CaptureRequest.FLASH_MODE_OFF)
+                } else {
+                    if (manualIsoOverride == null && manualShutterOverrideNs == null) {
+                        builder.set(
+                            CaptureRequest.CONTROL_AE_MODE,
+                            CaptureRequest.CONTROL_AE_MODE_ON_AUTO_FLASH
+                        )
+                    }
+                    builder.set(CaptureRequest.FLASH_MODE, CaptureRequest.FLASH_MODE_OFF)
+                }
+            }
+            FlashMode.OFF -> {
+                builder.set(CaptureRequest.FLASH_MODE, CaptureRequest.FLASH_MODE_OFF)
+            }
+        }
     }
 
     private fun applyPreviewExposureMode(builder: CaptureRequest.Builder) {
@@ -1195,6 +1247,7 @@ class Camera2BracketingManager(private val context: Context) {
                 set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF)
                 set(CaptureRequest.LENS_FOCUS_DISTANCE, clamped)
                 applyPreviewExposureMode(this)
+                applyFlashMode(this, isMultiFrameFocus = false)
                 set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO)
             }.build()
             session.setRepeatingRequest(request, previewCaptureCallback, backgroundHandler)
@@ -1315,6 +1368,7 @@ class Camera2BracketingManager(private val context: Context) {
                 set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
                 set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
                 applyPreviewExposureMode(this)
+                applyFlashMode(this, isMultiFrameFocus = false)
                 set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO)
             }.build()
             session.setRepeatingRequest(request, previewCaptureCallback, backgroundHandler)
@@ -1585,6 +1639,7 @@ class Camera2BracketingManager(private val context: Context) {
                     addTarget(previewSurf)
                     applyLockedExposureAndWb(this, locked)
                     applySensorProfileToRequest(this)
+                    applyFlashMode(this, isMultiFrameFocus = true)
                     set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF)
                     set(CaptureRequest.LENS_FOCUS_DISTANCE, focusDistance)
                 }.build()
@@ -1626,6 +1681,7 @@ class Camera2BracketingManager(private val context: Context) {
                     }
                     applyLockedExposureAndWb(this, locked)
                     applySensorProfileToRequest(this)
+                    applyFlashMode(this, isMultiFrameFocus = true)
                     set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF)
                     set(CaptureRequest.LENS_FOCUS_DISTANCE, focusDistance)
                 }.build()

@@ -482,7 +482,9 @@ Java_com_arnab_stackcam_NativeStacker_alignAndFocusStack(
     jfloatArray imuHomographiesArray,
     jfloatArray shakeScoresArray,
     jfloatArray frameWeightsArray,
-    jstring deghostMaskPathJni
+    jstring deghostMaskPathJni,
+    jstring sessionPlanesDirJni,
+    jstring focusMapOutputPathJni
 ) {
     const auto tTotal = Clock::now();
     try {
@@ -492,6 +494,8 @@ Java_com_arnab_stackcam_NativeStacker_alignAndFocusStack(
         const std::vector<float> shakeScores = jfloatArrayToVector(env, shakeScoresArray);
         const std::vector<float> frameWeights = jfloatArrayToVector(env, frameWeightsArray);
         const std::string deghostMaskPath = jstringToStdString(env, deghostMaskPathJni);
+        const std::string sessionPlanesDir = jstringToStdString(env, sessionPlanesDirJni);
+        const std::string focusMapOutputPath = jstringToStdString(env, focusMapOutputPathJni);
 
         if (paths.empty() || outPath.empty()) return JNI_FALSE;
         if (paths.size() == 1) return copyFileBinary(paths[0], outPath) ? JNI_TRUE : JNI_FALSE;
@@ -651,6 +655,22 @@ Java_com_arnab_stackcam_NativeStacker_alignAndFocusStack(
         LOGI("[FocusStack] align (sequential ORB+ECC ref=%zu, borderMargin=%d,%d): %lld ms",
              refIdx, invalidMarginX, invalidMarginY, elapsedMs(tAlign));
 
+        // Optional: dump aligned planes into session directory (JPEG q93, zero memory duplication)
+        if (!sessionPlanesDir.empty()) {
+            const auto tDump = Clock::now();
+            std::vector<int> planeParams = {cv::IMWRITE_JPEG_QUALITY, 93};
+            char nameBuf[64];
+            for (size_t i = 0; i < nFrames; ++i) {
+                std::snprintf(nameBuf, sizeof(nameBuf), "/plane_%02zu.jpg", i);
+                const std::string planePath = sessionPlanesDir + nameBuf;
+                if (!cv::imwrite(planePath, frames[i], planeParams)) {
+                    LOGE("[FocusStack] Failed saving aligned plane %s", planePath.c_str());
+                }
+            }
+            LOGI("[FocusStack] dumped %zu aligned planes to %s in %lld ms",
+                 nFrames, sessionPlanesDir.c_str(), elapsedMs(tDump));
+        }
+
         // 3. Dynamic pyramid depth + half-res adaptive flat-region confidence blending
         const auto tMerge = Clock::now();
 
@@ -667,6 +687,10 @@ Java_com_arnab_stackcam_NativeStacker_alignAndFocusStack(
         std::vector<cv::Mat> scoreMaps(nFrames);
         cv::Mat maxScore(scoreSize, CV_32F, cv::Scalar(-1.0f));
         cv::Mat minScore(scoreSize, CV_32F, cv::Scalar(1e30f));
+        cv::Mat bestPlaneHalf;
+        if (!focusMapOutputPath.empty()) {
+            bestPlaneHalf = cv::Mat(scoreSize, CV_8U, cv::Scalar(static_cast<unsigned char>(bestRefIdx)));
+        }
 
         for (size_t i = 0; i < nFrames; ++i) {
             const float motionW = hasShake ? computeMotionQualityWeight(shakeScores[i]) : 1.0f;
@@ -704,9 +728,26 @@ Java_com_arnab_stackcam_NativeStacker_alignAndFocusStack(
                 }
             }
 
+            if (!bestPlaneHalf.empty()) {
+                cv::Mat better;
+                cv::compare(scoreMap, maxScore, better, cv::CMP_GT);
+                bestPlaneHalf.setTo(cv::Scalar(static_cast<unsigned char>(i)), better);
+                better.release();
+            }
             cv::max(maxScore, scoreMap, maxScore);
             cv::min(minScore, scoreMap, minScore);
             scoreMaps[i] = std::move(scoreMap);
+        }
+
+        // Optional: save 8-bit grayscale best-plane index map for instant tap-to-refocus
+        if (!bestPlaneHalf.empty()) {
+            if (cv::imwrite(focusMapOutputPath, bestPlaneHalf)) {
+                LOGI("[FocusStack] saved focus_map -> %s (%dx%d)",
+                     focusMapOutputPath.c_str(), bestPlaneHalf.cols, bestPlaneHalf.rows);
+            } else {
+                LOGE("[FocusStack] failed saving focus_map -> %s", focusMapOutputPath.c_str());
+            }
+            bestPlaneHalf.release();
         }
 
         // Estimate 90th-percentile scene sharpness on a fast strided sample for adaptive thresholds

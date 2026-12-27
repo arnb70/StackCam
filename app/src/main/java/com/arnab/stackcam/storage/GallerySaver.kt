@@ -167,6 +167,36 @@ object GallerySaver {
         }
     }
 
+    /**
+     * Writes a RAW_SENSOR [Image] directly to a local session file (e.g. `filesDir/sessions/<ts>/raw/raw_00.dng`).
+     * Closes [DngCreator] immediately after writing. Caller must close [rawImage].
+     */
+    fun saveRawDngToFile(
+        characteristics: CameraCharacteristics,
+        captureResult: TotalCaptureResult,
+        rawImage: Image,
+        destFile: File,
+        orientation: Int = android.media.ExifInterface.ORIENTATION_ROTATE_90
+    ): Boolean {
+        var dngCreator: DngCreator? = null
+        return try {
+            destFile.parentFile?.mkdirs()
+            dngCreator = DngCreator(characteristics, captureResult).apply {
+                setOrientation(orientation)
+            }
+            FileOutputStream(destFile).use { out ->
+                dngCreator.writeImage(out, rawImage)
+            }
+            Log.i(TAG, "Saved session DNG: ${destFile.absolutePath} (${destFile.length() / 1024} KB)")
+            true
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed writing session DNG ${destFile.absolutePath}", e)
+            false
+        } finally {
+            runCatching { dngCreator?.close() }
+        }
+    }
+
     private fun saveStreamWithScopedStorage(
         context: Context,
         displayName: String,

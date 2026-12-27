@@ -12,6 +12,9 @@ import com.arnab.stackcam.camera.CalibrationManager
 import com.arnab.stackcam.camera.Camera2BracketingManager
 import com.arnab.stackcam.camera.CameraCalibrationInfo
 import com.arnab.stackcam.storage.GallerySaver
+import com.arnab.stackcam.storage.SessionMetadata
+import com.arnab.stackcam.storage.SessionRecord
+import com.arnab.stackcam.storage.SessionStore
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -57,6 +60,9 @@ data class StackUiState(
     val useDarkFrameSubtraction: Boolean = false,
     val imuSensorStatus: String = "Unavailable",
     val showCalibrationDialog: Boolean = false,
+    val showSessionViewer: Boolean = false,
+    val sessions: List<SessionRecord> = emptyList(),
+    val selectedSessionIndex: Int = 0,
     val processingState: ProcessingState = ProcessingState.Idle,
     val lastThumbnail: Bitmap? = null,
     val lastSavedUri: Uri? = null
@@ -87,6 +93,112 @@ class StackCamViewModel(application: Application) : AndroidViewModel(application
 
     private val _uiState = MutableStateFlow(StackUiState())
     val uiState: StateFlow<StackUiState> = _uiState.asStateFlow()
+
+    init {
+        refreshSessions()
+    }
+
+    fun refreshSessions() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val loaded = SessionStore.listSessions(getApplication())
+            val latestThumb = loaded.firstOrNull()?.let { record ->
+                SessionStore.decodeMergedBitmap(
+                    record.mergedFile,
+                    record.metadata.rotationDegrees,
+                    THUMBNAIL_MAX_WIDTH
+                )
+            }
+            val latestUri = loaded.firstOrNull()?.metadata?.mergedUri?.let(Uri::parse)
+            _uiState.update { state ->
+                state.copy(
+                    sessions = loaded,
+                    selectedSessionIndex = state.selectedSessionIndex.coerceIn(
+                        0,
+                        (loaded.size - 1).coerceAtLeast(0)
+                    ),
+                    lastThumbnail = latestThumb ?: state.lastThumbnail,
+                    lastSavedUri = latestUri ?: state.lastSavedUri
+                )
+            }
+        }
+    }
+
+    fun openSessionViewer() {
+        refreshSessions()
+        _uiState.update { it.copy(showSessionViewer = true, selectedSessionIndex = 0) }
+    }
+
+    fun closeSessionViewer() {
+        _uiState.update { it.copy(showSessionViewer = false) }
+    }
+
+    fun selectSession(index: Int) {
+        _uiState.update { state ->
+            if (state.sessions.isEmpty()) state
+            else state.copy(selectedSessionIndex = index.coerceIn(0, state.sessions.lastIndex))
+        }
+    }
+
+    fun deleteSession(record: SessionRecord) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val deleted = SessionStore.deleteSession(record.sessionDir)
+            val remaining = SessionStore.listSessions(getApplication())
+            val newThumb = remaining.firstOrNull()?.let {
+                SessionStore.decodeMergedBitmap(it.mergedFile, it.metadata.rotationDegrees, THUMBNAIL_MAX_WIDTH)
+            }
+            _uiState.update { state ->
+                state.copy(
+                    sessions = remaining,
+                    selectedSessionIndex = state.selectedSessionIndex.coerceIn(
+                        0,
+                        (remaining.size - 1).coerceAtLeast(0)
+                    ),
+                    lastThumbnail = newThumb,
+                    showSessionViewer = if (remaining.isEmpty()) false else state.showSessionViewer,
+                    processingState = if (deleted) {
+                        ProcessingState.Info("Session deleted")
+                    } else {
+                        ProcessingState.Error("Failed deleting session")
+                    }
+                )
+            }
+        }
+    }
+
+    fun exportRefocusedCopy(record: SessionRecord, planePosition: Float) {
+        viewModelScope.launch {
+            _uiState.update { it.copy(processingState = ProcessingState.Merging("Exporting refocused copy...")) }
+            val uri = withContext(Dispatchers.IO) {
+                SessionStore.exportRefocusedCopy(getApplication(), record, planePosition)
+            }
+            _uiState.update {
+                it.copy(
+                    processingState = if (uri != null) {
+                        ProcessingState.Info("Saved refocused copy to Pictures/StackCam")
+                    } else {
+                        ProcessingState.Error("Failed exporting refocused copy")
+                    }
+                )
+            }
+        }
+    }
+
+    fun exportMergedCopy(record: SessionRecord) {
+        viewModelScope.launch {
+            val uri = withContext(Dispatchers.IO) {
+                SessionStore.exportMergedCopy(getApplication(), record)
+            }
+            _uiState.update {
+                it.copy(
+                    processingState = if (uri != null) {
+                        ProcessingState.Info("Saved copy to Pictures/StackCam")
+                    } else {
+                        ProcessingState.Error("Failed exporting copy")
+                    }
+                )
+            }
+        }
+    }
 
     fun syncHardwareCapabilities(
         minFocusDistance: Float,
@@ -269,11 +381,7 @@ class StackCamViewModel(application: Application) : AndroidViewModel(application
     }
 
     /**
-     * Unified Stack capture & merge pipeline:
-     * - `!isHdrEnabled` -> Focus-only (N frames, `alignAndFocusStack`, `STACK_FOCUS`)
-     * - `isHdrEnabled && |near - far| < 0.2D` -> Exposure-only (3 frames, `alignAndExposureStack`, `STACK_HDR`)
-     * - `isHdrEnabled && |near - far| >= 0.2D` -> N + 2 Hybrid (focus-merge N frames to temp JPEG,
-     *   then Mertens HDR-merge `[under, focusTemp, over]`, `STACK_HYBRID`)
+     * Unified Stack capture & merge pipeline with refocusable session bundle persistence.
      */
     fun triggerCaptureAndStack(cameraManager: Camera2BracketingManager) {
         val snapshot = _uiState.value
@@ -290,10 +398,18 @@ class StackCamViewModel(application: Application) : AndroidViewModel(application
         _uiState.update { it.copy(processingState = ProcessingState.Capturing(0, targetTotal)) }
 
         viewModelScope.launch {
+            val sessionTimestamp = GallerySaver.createSessionTimestamp()
+            val sessionDir = SessionStore.createSessionDir(appContext, sessionTimestamp)
+            val sessionPlanesDir = File(sessionDir, SessionStore.PLANES_DIR)
+            val sessionRawDir = File(sessionDir, SessionStore.RAW_DIR)
+            val focusMapFile = File(sessionDir, SessionStore.FOCUS_MAP_FILE)
+            val sessionMergedFile = File(sessionDir, SessionStore.MERGED_FILE)
+
             val mergedFile = File(appContext.cacheDir, "stack_merged_output.jpg")
             val focusHybridTempFile = File(appContext.cacheDir, "stack_focus_hybrid_tmp.jpg")
             val stackTmpDir = File(appContext.cacheDir, "stack_tmp")
             val aiEngine = if (snapshot.isAiMergeEnabled) AiMergeEngine(appContext) else null
+            var sessionCommitted = false
 
             try {
                 // 1. Capture frames according to unified routing
@@ -314,7 +430,9 @@ class StackCamViewModel(application: Application) : AndroidViewModel(application
                         farDiopter = snapshot.farDiopter,
                         frameCount = snapshot.focusFrameCount,
                         isRawEnabled = snapshot.isRawEnabled,
-                        hdrEvStep = if (isHybrid) snapshot.evStep else null
+                        hdrEvStep = if (isHybrid) snapshot.evStep else null,
+                        sessionTimestampOverride = sessionTimestamp,
+                        sessionRawDir = if (snapshot.isRawEnabled) sessionRawDir else null
                     ) { current, total ->
                         _uiState.update {
                             it.copy(processingState = ProcessingState.Capturing(current, total))
@@ -355,7 +473,7 @@ class StackCamViewModel(application: Application) : AndroidViewModel(application
                     null
                 }
 
-                // 3. Native OpenCV merge
+                // 3. Native OpenCV merge (saving aligned planes + focus_map.png for focus/hybrid stacks)
                 val prefix: String
                 val mergeSucceeded: Boolean
                 val denoiseAvgIso: Int
@@ -381,7 +499,6 @@ class StackCamViewModel(application: Application) : AndroidViewModel(application
                     captureResult.underExposedPath != null &&
                     captureResult.overExposedPath != null
                 ) {
-                    // Stage A: Merge the N locked-AE focus planes into a temp JPEG
                     _uiState.update { it.copy(processingState = ProcessingState.Merging("Merging focus planes...")) }
                     val focusOk = withContext(Dispatchers.Default) {
                         if (!NativeStacker.ensureLoaded()) return@withContext false
@@ -391,7 +508,9 @@ class StackCamViewModel(application: Application) : AndroidViewModel(application
                             imuHomographies = captureResult.imuHomographies,
                             shakeScores = captureResult.shakeScores,
                             frameWeights = frameWeights,
-                            deghostMaskPath = deghostMaskFile?.absolutePath
+                            deghostMaskPath = deghostMaskFile?.absolutePath,
+                            sessionPlanesDir = sessionPlanesDir.absolutePath,
+                            focusMapOutputPath = focusMapFile.absolutePath
                         )
                     }
                     if (!focusOk || !focusHybridTempFile.exists() || focusHybridTempFile.length() == 0L) {
@@ -401,7 +520,6 @@ class StackCamViewModel(application: Application) : AndroidViewModel(application
                         return@launch
                     }
 
-                    // Stage B: Mertens HDR merge of [underPath, focusStackedTempPath, overPath]
                     _uiState.update { it.copy(processingState = ProcessingState.Merging("Fusing HDR + focus...")) }
                     prefix = "STACK_HYBRID"
                     denoiseAvgIso = captureResult.hybridSensorBundle?.averageIso
@@ -437,7 +555,9 @@ class StackCamViewModel(application: Application) : AndroidViewModel(application
                             imuHomographies = captureResult.imuHomographies,
                             shakeScores = captureResult.shakeScores,
                             frameWeights = frameWeights,
-                            deghostMaskPath = deghostMaskFile?.absolutePath
+                            deghostMaskPath = deghostMaskFile?.absolutePath,
+                            sessionPlanesDir = sessionPlanesDir.absolutePath,
+                            focusMapOutputPath = focusMapFile.absolutePath
                         )
                     }
                 }
@@ -452,6 +572,7 @@ class StackCamViewModel(application: Application) : AndroidViewModel(application
                 // Stage 4: Optional high-ISO post-stack AI denoiser hook (ISO >= 800 only)
                 aiEngine?.denoiseIfNeeded(mergedFile.absolutePath, denoiseAvgIso)
 
+                // Save to Pictures/StackCam in MediaStore (preserving existing behavior)
                 val savedUri = withContext(Dispatchers.IO) {
                     GallerySaver.saveStackedJpeg(
                         context = appContext,
@@ -468,19 +589,53 @@ class StackCamViewModel(application: Application) : AndroidViewModel(application
                     return@launch
                 }
 
+                // Persist merged.jpg + meta.json inside filesDir/sessions/<timestamp>/
+                withContext(Dispatchers.IO) {
+                    mergedFile.copyTo(sessionMergedFile, overwrite = true)
+                    val diopters = if (isPureHdr) {
+                        emptyList()
+                    } else {
+                        captureResult.sensorBundle.frames.map { it.focusDistanceDiopter }
+                    }
+                    val meta = SessionMetadata(
+                        timestamp = sessionTimestamp,
+                        frameCount = diopters.size,
+                        nearDiopter = snapshot.nearDiopter,
+                        farDiopter = snapshot.farDiopter,
+                        diopters = diopters,
+                        hasRaw = captureResult.sessionRawFiles.isNotEmpty(),
+                        hasHdr = isPureHdr || (isHybrid && prefix == "STACK_HYBRID"),
+                        mergedUri = savedUri.toString(),
+                        rotationDegrees = cameraManager.sensorOrientation,
+                        rawFileNames = captureResult.sessionRawFiles
+                    )
+                    SessionStore.saveMetadata(sessionDir, meta)
+                    sessionCommitted = true
+                }
+
                 val thumbnail = withContext(Dispatchers.IO) {
-                    decodeThumbnail(mergedFile, THUMBNAIL_MAX_WIDTH)
+                    SessionStore.decodeMergedBitmap(
+                        sessionMergedFile,
+                        cameraManager.sensorOrientation,
+                        THUMBNAIL_MAX_WIDTH
+                    )
+                }
+
+                val refreshedSessions = withContext(Dispatchers.IO) {
+                    SessionStore.listSessions(appContext)
                 }
 
                 val savedMsg = if (snapshot.isRawEnabled && snapshot.supportsRaw) {
-                    "Saved JPEG + RAW DNGs to Pictures/StackCam"
+                    "Saved session + RAW DNGs & Pictures/StackCam"
                 } else {
                     "Saved to Pictures/StackCam"
                 }
 
-                Log.i(TAG, "Stack pipeline complete ($prefix): $savedUri")
+                Log.i(TAG, "Stack pipeline complete ($prefix): $savedUri | session=${sessionDir.name}")
                 _uiState.update {
                     it.copy(
+                        sessions = refreshedSessions,
+                        selectedSessionIndex = 0,
                         processingState = ProcessingState.Saved(savedUri, thumbnail, savedMsg),
                         lastThumbnail = thumbnail ?: it.lastThumbnail,
                         lastSavedUri = savedUri
@@ -494,6 +649,9 @@ class StackCamViewModel(application: Application) : AndroidViewModel(application
             } finally {
                 runCatching { aiEngine?.close() }
                 withContext(Dispatchers.IO) {
+                    if (!sessionCommitted) {
+                        SessionStore.deleteSession(sessionDir)
+                    }
                     if (stackTmpDir.exists()) {
                         stackTmpDir.listFiles()?.forEach { it.delete() }
                     }
@@ -505,22 +663,6 @@ class StackCamViewModel(application: Application) : AndroidViewModel(application
                     }
                 }
             }
-        }
-    }
-
-    private fun decodeThumbnail(file: File, maxWidth: Int): Bitmap? {
-        return try {
-            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-            BitmapFactory.decodeFile(file.absolutePath, bounds)
-            var sampleSize = 1
-            while (bounds.outWidth / sampleSize > maxWidth) {
-                sampleSize *= 2
-            }
-            val opts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
-            BitmapFactory.decodeFile(file.absolutePath, opts)
-        } catch (e: Exception) {
-            Log.w(TAG, "Failed to decode thumbnail", e)
-            null
         }
     }
 }

@@ -60,7 +60,8 @@ data class BracketCaptureResult(
     val overExposedPath: String? = null,
     val hybridImuHomographies: FloatArray? = null,
     val hybridShakeScores: FloatArray? = null,
-    val hybridSensorBundle: SensorFusionBundle? = null
+    val hybridSensorBundle: SensorFusionBundle? = null,
+    val sessionRawFiles: List<String> = emptyList()
 )
 
 /**
@@ -161,6 +162,9 @@ class Camera2BracketingManager(private val context: Context) {
     private val pendingRawImages = ConcurrentHashMap<Long, Image>()
     private val pendingRawFileNames = ConcurrentHashMap<Long, String>()
     private val queuedRawFileNames = ConcurrentLinkedQueue<String>()
+    @Volatile
+    private var activeSessionRawDir: File? = null
+    private val activeSavedRawFiles = java.util.Collections.synchronizedList(mutableListOf<String>())
 
     // Per-frame IMU samples captured during an active burst
     private val activeImuSamples = java.util.Collections.synchronizedList(mutableListOf<ImuSample?>())
@@ -722,6 +726,8 @@ class Camera2BracketingManager(private val context: Context) {
         frameCount: Int,
         isRawEnabled: Boolean = false,
         hdrEvStep: Float? = null,
+        sessionTimestampOverride: String? = null,
+        sessionRawDir: File? = null,
         onProgress: (current: Int, total: Int) -> Unit
     ): BracketCaptureResult = withContext(Dispatchers.Default) {
         if (!isCapturing.compareAndSet(false, true)) {
@@ -741,7 +747,7 @@ class Camera2BracketingManager(private val context: Context) {
 
         val useRaw = isRawEnabled && supportsRaw && sessionIncludesRaw && rawImageReader?.surface != null
         val rawSurf = if (useRaw) rawImageReader?.surface else null
-        val sessionTimestamp = GallerySaver.createSessionTimestamp()
+        val sessionTimestamp = sessionTimestampOverride ?: GallerySaver.createSessionTimestamp()
 
         val safeCount = max(2, frameCount)
         val captureExtraHdr = hdrEvStep != null && hdrEvStep > 0f
@@ -762,6 +768,8 @@ class Camera2BracketingManager(private val context: Context) {
         activeFrameTarget = totalExpected
         activeProgressCallback = onProgress
         clearPendingRawBuffers()
+        activeSessionRawDir = if (useRaw) sessionRawDir else null
+        activeSavedRawFiles.clear()
         activeImuSamples.clear()
         activeShakeScores.clear()
         imuTracker.start()
@@ -815,11 +823,15 @@ class Camera2BracketingManager(private val context: Context) {
                 activeSingleFrameDeferred = frameDeferred
 
                 if (useRaw) {
-                    val dngName = GallerySaver.buildFocusDngFileName(
-                        sessionTimestamp = sessionTimestamp,
-                        frameIndexOneBased = step + 1,
-                        diopter = focusDistance
-                    )
+                    val dngName = if (sessionRawDir != null) {
+                        String.format(Locale.US, "raw_%02d.dng", step)
+                    } else {
+                        GallerySaver.buildFocusDngFileName(
+                            sessionTimestamp = sessionTimestamp,
+                            frameIndexOneBased = step + 1,
+                            diopter = focusDistance
+                        )
+                    }
                     queuedRawFileNames.add(dngName)
                 }
 
@@ -916,12 +928,16 @@ class Camera2BracketingManager(private val context: Context) {
                         2.0.pow(evOffset.toDouble())
                     )
                     if (useRaw) {
-                        val dngName = GallerySaver.buildExposureDngFileName(
-                            prefix = "STACK_HYBRID",
-                            sessionTimestamp = sessionTimestamp,
-                            frameIndexOneBased = safeCount + eIdx + 1,
-                            evOffset = evOffset
-                        )
+                        val dngName = if (sessionRawDir != null) {
+                            String.format(Locale.US, "raw_%02d.dng", safeCount + eIdx)
+                        } else {
+                            GallerySaver.buildExposureDngFileName(
+                                prefix = "STACK_HYBRID",
+                                sessionTimestamp = sessionTimestamp,
+                                frameIndexOneBased = safeCount + eIdx + 1,
+                                evOffset = evOffset
+                            )
+                        }
                         queuedRawFileNames.add(dngName)
                     }
 
@@ -1020,6 +1036,7 @@ class Camera2BracketingManager(private val context: Context) {
             isCapturing.set(false)
         }
 
+        val savedRawList = synchronized(activeSavedRawFiles) { activeSavedRawFiles.toList() }
         val bundle = SensorFusionBundle(frameMetas, homographies, shakeArr)
         if (frameMetas.isNotEmpty()) {
             bundle.writeSensorMetaJson(cacheDir)
@@ -1033,7 +1050,8 @@ class Camera2BracketingManager(private val context: Context) {
             overExposedPath = overPath,
             hybridImuHomographies = hybridHomographies,
             hybridShakeScores = hybridShakeArr,
-            hybridSensorBundle = hybridBundle
+            hybridSensorBundle = hybridBundle,
+            sessionRawFiles = savedRawList
         )
     }
 
@@ -1348,13 +1366,27 @@ class Camera2BracketingManager(private val context: Context) {
         try {
             val chars = cameraCharacteristics
             if (chars != null) {
-                GallerySaver.saveRawDng(
-                    context = context,
-                    characteristics = chars,
-                    captureResult = result,
-                    rawImage = rawImage,
-                    fileName = fileName
-                )
+                val rawDir = activeSessionRawDir
+                if (rawDir != null) {
+                    val destFile = File(rawDir, fileName)
+                    val ok = GallerySaver.saveRawDngToFile(
+                        characteristics = chars,
+                        captureResult = result,
+                        rawImage = rawImage,
+                        destFile = destFile
+                    )
+                    if (ok) {
+                        activeSavedRawFiles.add(fileName)
+                    }
+                } else {
+                    GallerySaver.saveRawDng(
+                        context = context,
+                        characteristics = chars,
+                        captureResult = result,
+                        rawImage = rawImage,
+                        fileName = fileName
+                    )
+                }
             }
         } finally {
             // Always close RAW image immediately so maxImages=2 queue never stalls.
@@ -1363,6 +1395,7 @@ class Camera2BracketingManager(private val context: Context) {
     }
 
     private fun clearPendingRawBuffers() {
+        activeSessionRawDir = null
         pendingRawImages.values.forEach { img -> runCatching { img.close() } }
         pendingRawImages.clear()
         pendingRawResults.clear()

@@ -1,7 +1,6 @@
 package com.arnab.stackcam.ui
 
 import android.graphics.SurfaceTexture
-import android.net.Uri
 import android.util.Size
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.Canvas
@@ -98,7 +97,7 @@ fun StackCamScreen(
     onHdrEnabledChange: (Boolean) -> Unit,
     onEvStepChange: (Float) -> Unit,
     onShutterPressed: () -> Unit,
-    onOpenGalleryItem: (Uri) -> Unit,
+    onOpenSessionViewer: () -> Unit,
     onTapToFocus: (normX: Float, normY: Float) -> Unit,
     onTransientConsumed: () -> Unit
 ) {
@@ -212,8 +211,8 @@ fun StackCamScreen(
             ) {
                 GalleryThumbnailButton(
                     thumbnail = uiState.lastThumbnail,
-                    enabled = uiState.lastSavedUri != null && !uiState.isBusy,
-                    onClick = { uiState.lastSavedUri?.let(onOpenGalleryItem) }
+                    enabled = (uiState.sessions.isNotEmpty() || uiState.lastSavedUri != null) && !uiState.isBusy,
+                    onClick = onOpenSessionViewer
                 )
 
                 ShutterButton(

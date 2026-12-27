@@ -47,6 +47,8 @@ object NativeStacker {
      * @param shakeScores Optional per-frame gyroscope angular speed in rad/s (penalizes motion-blurred frames).
      * @param frameWeights Optional per-frame sensor-reliability weights (from ISO + shutter + motion).
      * @param deghostMaskPath Optional AI subject/moving-region confidence mask PNG path.
+     * @param sessionPlanesDir Optional directory where aligned `plane_00.jpg .. plane_{N-1}.jpg` are saved (q93).
+     * @param focusMapOutputPath Optional path where 8-bit grayscale best-plane index map `focus_map.png` is saved.
      */
     external fun alignAndFocusStack(
         imagePaths: Array<String>,
@@ -54,7 +56,9 @@ object NativeStacker {
         imuHomographies: FloatArray? = null,
         shakeScores: FloatArray? = null,
         frameWeights: FloatArray? = null,
-        deghostMaskPath: String? = null
+        deghostMaskPath: String? = null,
+        sessionPlanesDir: String? = null,
+        focusMapOutputPath: String? = null
     ): Boolean
 
     /**

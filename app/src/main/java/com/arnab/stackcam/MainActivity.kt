@@ -18,6 +18,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.core.content.ContextCompat
 import com.arnab.stackcam.camera.Camera2BracketingManager
+import com.arnab.stackcam.ui.SessionViewerScreen
 import com.arnab.stackcam.ui.StackCamScreen
 import com.arnab.stackcam.ui.theme.StackCamTheme
 
@@ -61,45 +62,60 @@ class MainActivity : ComponentActivity() {
         setContent {
             val uiState by viewModel.uiState.collectAsState()
             StackCamTheme {
-                StackCamScreen(
-                    uiState = uiState,
-                    hasCameraPermission = hasCameraPermission,
-                    previewSize = cameraManager.previewSize,
-                    onRequestCameraPermission = {
-                        cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
-                    },
-                    onSurfaceAvailable = { surface ->
-                        activeSurfaceTexture = surface
-                        if (hasCameraPermission) {
-                            openCameraAndStartPreview()
-                        }
-                    },
-                    onSurfaceDestroyed = {
-                        activeSurfaceTexture = null
-                        cameraManager.closeCamera()
-                    },
-                    onToggleRaw = { viewModel.toggleRaw(cameraManager) },
-                    onToggleAiMerge = viewModel::toggleAiMerge,
-                    onOpenCalibrationDialog = { viewModel.setShowCalibrationDialog(true) },
-                    onDismissCalibrationDialog = { viewModel.setShowCalibrationDialog(false) },
-                    onCaptureDarkFrame = { viewModel.captureMasterDarkFrame(cameraManager) },
-                    onToggleDarkFrameSubtraction = viewModel::setUseDarkFrameSubtraction,
-                    onNearDiopterChange = { diopter ->
-                        viewModel.setNearDiopter(diopter)
-                        cameraManager.previewFocusDistance(diopter)
-                    },
-                    onFarDiopterChange = { diopter ->
-                        viewModel.setFarDiopter(diopter)
-                        cameraManager.previewFocusDistance(diopter)
-                    },
-                    onFocusFrameCountChange = viewModel::setFocusFrameCount,
-                    onHdrEnabledChange = viewModel::setHdrEnabled,
-                    onEvStepChange = viewModel::setEvStep,
-                    onShutterPressed = { viewModel.triggerCaptureAndStack(cameraManager) },
-                    onOpenGalleryItem = ::openImageInGallery,
-                    onTapToFocus = { x, y -> cameraManager.focusAtPoint(x, y) },
-                    onTransientConsumed = viewModel::clearTransientState
-                )
+                if (uiState.showSessionViewer) {
+                    SessionViewerScreen(
+                        sessions = uiState.sessions,
+                        selectedIndex = uiState.selectedSessionIndex,
+                        processingState = uiState.processingState,
+                        onSelectSession = viewModel::selectSession,
+                        onBack = viewModel::closeSessionViewer,
+                        onDeleteSession = viewModel::deleteSession,
+                        onExportMergedCopy = viewModel::exportMergedCopy,
+                        onExportRefocusedCopy = viewModel::exportRefocusedCopy,
+                        onOpenSystemGallery = ::openImageInGallery,
+                        onTransientConsumed = viewModel::clearTransientState
+                    )
+                } else {
+                    StackCamScreen(
+                        uiState = uiState,
+                        hasCameraPermission = hasCameraPermission,
+                        previewSize = cameraManager.previewSize,
+                        onRequestCameraPermission = {
+                            cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+                        },
+                        onSurfaceAvailable = { surface ->
+                            activeSurfaceTexture = surface
+                            if (hasCameraPermission) {
+                                openCameraAndStartPreview()
+                            }
+                        },
+                        onSurfaceDestroyed = {
+                            activeSurfaceTexture = null
+                            cameraManager.closeCamera()
+                        },
+                        onToggleRaw = { viewModel.toggleRaw(cameraManager) },
+                        onToggleAiMerge = viewModel::toggleAiMerge,
+                        onOpenCalibrationDialog = { viewModel.setShowCalibrationDialog(true) },
+                        onDismissCalibrationDialog = { viewModel.setShowCalibrationDialog(false) },
+                        onCaptureDarkFrame = { viewModel.captureMasterDarkFrame(cameraManager) },
+                        onToggleDarkFrameSubtraction = viewModel::setUseDarkFrameSubtraction,
+                        onNearDiopterChange = { diopter ->
+                            viewModel.setNearDiopter(diopter)
+                            cameraManager.previewFocusDistance(diopter)
+                        },
+                        onFarDiopterChange = { diopter ->
+                            viewModel.setFarDiopter(diopter)
+                            cameraManager.previewFocusDistance(diopter)
+                        },
+                        onFocusFrameCountChange = viewModel::setFocusFrameCount,
+                        onHdrEnabledChange = viewModel::setHdrEnabled,
+                        onEvStepChange = viewModel::setEvStep,
+                        onShutterPressed = { viewModel.triggerCaptureAndStack(cameraManager) },
+                        onOpenSessionViewer = viewModel::openSessionViewer,
+                        onTapToFocus = { x, y -> cameraManager.focusAtPoint(x, y) },
+                        onTransientConsumed = viewModel::clearTransientState
+                    )
+                }
             }
         }
     }
@@ -132,10 +148,16 @@ class MainActivity : ComponentActivity() {
         )
     }
 
-    private fun openImageInGallery(uri: Uri) {
-        val intent = Intent(Intent.ACTION_VIEW).apply {
-            setDataAndType(uri, "image/jpeg")
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+    private fun openImageInGallery(uri: Uri?) {
+        val intent = if (uri != null) {
+            Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, "image/jpeg")
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+        } else {
+            Intent(Intent.ACTION_VIEW).apply {
+                type = "image/*"
+            }
         }
         runCatching { startActivity(intent) }
             .onFailure {

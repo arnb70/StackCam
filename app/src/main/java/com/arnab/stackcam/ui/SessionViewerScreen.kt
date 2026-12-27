@@ -4,7 +4,6 @@ import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
-import android.util.LruCache
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
@@ -71,6 +70,7 @@ import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.clipRect
@@ -109,6 +109,8 @@ import kotlin.math.min
 import kotlin.math.roundToInt
 
 private const val STRIP_THUMB_EDGE = 200
+private const val REFOCUS_PREVIEW_MAX_EDGE = 1600
+private const val FOCUS_MAP_WIDTH = 240
 
 private enum class ViewerMode(val label: String) {
     ALL_IN_FOCUS("All-in-Focus"),
@@ -152,14 +154,7 @@ fun SessionViewerScreen(
     val context = LocalContext.current
     val snackbarHostState = remember { SnackbarHostState() }
     val activeRecord = sessions.getOrNull(selectedIndex.coerceIn(0, max(0, sessions.lastIndex)))
-    val previewMaxEdge = deviceTier.viewerPreviewMaxEdge
-    val cacheCapacity = remember(activeRecord?.sessionDir?.name, deviceTier) {
-        if (deviceTier.isHighMemDevice && activeRecord != null) {
-            max(activeRecord.metadata.frameCount, deviceTier.viewerLruMaxEntries)
-        } else {
-            deviceTier.viewerLruMaxEntries
-        }
-    }
+    val previewMaxEdge = min(deviceTier.viewerPreviewMaxEdge, REFOCUS_PREVIEW_MAX_EDGE)
 
     var viewerMode by remember(activeRecord?.sessionDir?.name) { mutableStateOf(ViewerMode.ALL_IN_FOCUS) }
     var targetPlanePos by remember(activeRecord?.sessionDir?.name) { mutableFloatStateOf(0f) }
@@ -168,15 +163,11 @@ fun SessionViewerScreen(
     var showInfoSheet by remember { mutableStateOf(false) }
 
     var mergedBitmap by remember(activeRecord?.sessionDir?.name) { mutableStateOf<Bitmap?>(null) }
-    var focusMapBitmap by remember(activeRecord?.sessionDir?.name) { mutableStateOf<Bitmap?>(null) }
-    var cacheTick by remember(activeRecord?.sessionDir?.name) { mutableIntStateOf(0) }
-    val planeLruCache = remember(activeRecord?.sessionDir?.name, cacheCapacity) {
-        object : LruCache<Int, Bitmap>(cacheCapacity) {
-            override fun entryRemoved(evicted: Boolean, key: Int, oldValue: Bitmap, newValue: Bitmap?) {
-                if (evicted && newValue !== oldValue && !oldValue.isRecycled) oldValue.recycle()
-            }
-        }
-    }
+    var previewRawBitmaps by remember(activeRecord?.sessionDir?.name) { mutableStateOf<List<Bitmap>>(emptyList()) }
+    var previewBitmaps by remember(activeRecord?.sessionDir?.name) { mutableStateOf<List<ImageBitmap>>(emptyList()) }
+    var focusIndexMap by remember(activeRecord?.sessionDir?.name) { mutableStateOf<ByteArray?>(null) }
+    var focusMapW by remember(activeRecord?.sessionDir?.name) { mutableIntStateOf(0) }
+    var focusMapH by remember(activeRecord?.sessionDir?.name) { mutableIntStateOf(0) }
     val stripThumbs = remember { mutableStateMapOf<String, Bitmap>() }
 
     var zoomScale by remember(activeRecord?.sessionDir?.name) { mutableFloatStateOf(1f) }
@@ -215,60 +206,62 @@ fun SessionViewerScreen(
         }
     }
 
-    LaunchedEffect(activeRecord?.sessionDir?.absolutePath, previewMaxEdge, deviceTier.isHighMemDevice) {
+    LaunchedEffect(activeRecord?.sessionDir?.absolutePath, previewMaxEdge) {
         val rec = activeRecord ?: return@LaunchedEffect
         val loadedMerged = withContext(Dispatchers.IO) {
             SessionStore.decodeMergedBitmap(rec.mergedFile, rec.metadata.rotationDegrees, previewMaxEdge)
         }
-        val loadedMap = withContext(Dispatchers.IO) {
-            if (rec.focusMapFile.exists()) BitmapFactory.decodeFile(rec.focusMapFile.absolutePath) else null
-        }
         mergedBitmap = loadedMerged
-        focusMapBitmap = loadedMap
         if (rec.metadata.frameCount > 0) targetPlanePos = (rec.metadata.frameCount / 2).toFloat()
 
-        if (deviceTier.isHighMemDevice && rec.metadata.frameCount >= 2 && rec.planeFile(0).exists()) {
-            val semaphore = Semaphore(deviceTier.workerThreads)
-            val decoded = coroutineScope {
-                (0 until rec.metadata.frameCount).map { idx ->
-                    async(Dispatchers.IO) {
-                        semaphore.withPermit {
-                            if (planeLruCache.get(idx) == null) {
-                                idx to SessionStore.decodeOrientedBitmap(rec.planeFile(idx), rec.metadata.rotationDegrees, previewMaxEdge)
-                            } else idx to null
+        // 1. Pre-cache ALL aligned preview frames as screen-resolution ImageBitmaps (max 1600px) in parallel
+        if (rec.metadata.frameCount >= 2 && rec.planeFile(0).exists()) {
+            val semaphore = Semaphore(deviceTier.workerThreads.coerceAtLeast(2))
+            val decoded = withContext(Dispatchers.IO) {
+                coroutineScope {
+                    (0 until rec.metadata.frameCount).map { idx ->
+                        async {
+                            semaphore.withPermit {
+                                SessionStore.decodeOrientedBitmap(
+                                    rec.planeFile(idx),
+                                    rec.metadata.rotationDegrees,
+                                    previewMaxEdge
+                                )
+                            }
                         }
-                    }
-                }.awaitAll()
-            }
-            var added = false
-            for ((idx, bmp) in decoded) {
-                if (bmp != null) {
-                    planeLruCache.put(idx, bmp)
-                    added = true
+                    }.awaitAll()
                 }
             }
-            if (added) cacheTick++
-        }
-    }
+            val validRaw = decoded.filterNotNull()
+            previewRawBitmaps = validRaw
+            previewBitmaps = validRaw.map { it.asImageBitmap() }
 
-    LaunchedEffect(activeRecord?.sessionDir?.absolutePath, viewerMode, floor(animatedPlanePos).toInt(), previewMaxEdge) {
-        val rec = activeRecord ?: return@LaunchedEffect
-        if (deviceTier.isHighMemDevice || viewerMode == ViewerMode.ALL_IN_FOCUS || !canRefocus) return@LaunchedEffect
-        val center = floor(animatedPlanePos).toInt().coerceIn(0, rec.metadata.frameCount - 1)
-        val needed = listOf(center, center + 1, center - 1, center + 2).filter { it in 0 until rec.metadata.frameCount }
-        var updated = false
-        for (idx in needed) {
-            if (planeLruCache.get(idx) == null) {
-                val bmp = withContext(Dispatchers.IO) {
-                    SessionStore.decodeOrientedBitmap(rec.planeFile(idx), rec.metadata.rotationDegrees, previewMaxEdge)
-                }
-                if (bmp != null) {
-                    planeLruCache.put(idx, bmp)
-                    updated = true
+            // 2. Precompute compact O(1) ByteArray focus-index lookup map (240 x proportional H)
+            val mapResult = withContext(Dispatchers.Default) {
+                if (rec.focusMapFile.exists()) {
+                    val fmap = BitmapFactory.decodeFile(rec.focusMapFile.absolutePath)
+                    if (fmap != null && fmap.width > 0 && fmap.height > 0) {
+                        val res = sampleFocusMapToByteArray(
+                            fmap = fmap,
+                            rotationDegrees = rec.metadata.rotationDegrees,
+                            frameCount = validRaw.size,
+                            targetW = FOCUS_MAP_WIDTH
+                        )
+                        fmap.recycle()
+                        res
+                    } else {
+                        computeFocusIndexMap(validRaw, FOCUS_MAP_WIDTH)
+                    }
+                } else {
+                    computeFocusIndexMap(validRaw, FOCUS_MAP_WIDTH)
                 }
             }
+            if (mapResult != null) {
+                focusIndexMap = mapResult.data
+                focusMapW = mapResult.width
+                focusMapH = mapResult.height
+            }
         }
-        if (updated) cacheTick++
     }
 
     LaunchedEffect(sessions) {
@@ -287,11 +280,12 @@ fun SessionViewerScreen(
         onDispose {
             mergedBitmap?.recycle()
             mergedBitmap = null
-            focusMapBitmap?.recycle()
-            focusMapBitmap = null
-            val snapshot = planeLruCache.snapshot()
-            planeLruCache.evictAll()
-            snapshot.values.forEach { if (!it.isRecycled) it.recycle() }
+            previewRawBitmaps.forEach { if (!it.isRecycled) it.recycle() }
+            previewRawBitmaps = emptyList()
+            previewBitmaps = emptyList()
+            focusIndexMap = null
+            focusMapW = 0
+            focusMapH = 0
         }
     }
 
@@ -416,11 +410,12 @@ fun SessionViewerScreen(
             .fillMaxSize()
             .background(c.obsidianBg)
     ) {
-        val idxA = floor(animatedPlanePos).toInt().coerceIn(0, max(0, (activeRecord?.metadata?.frameCount ?: 1) - 1))
-        val idxB = min(idxA + 1, max(0, (activeRecord?.metadata?.frameCount ?: 1) - 1))
+        val maxIdx = max(0, (activeRecord?.metadata?.frameCount ?: 1) - 1)
+        val idxA = floor(animatedPlanePos).toInt().coerceIn(0, maxIdx)
+        val idxB = min(idxA + 1, maxIdx)
         val frac = (animatedPlanePos - idxA).coerceIn(0f, 1f)
-        val bmpA = remember(cacheTick, idxA) { planeLruCache.get(idxA) }
-        val bmpB = remember(cacheTick, idxB) { planeLruCache.get(idxB) }
+        val bmpA = previewBitmaps.getOrNull(idxA)
+        val bmpB = previewBitmaps.getOrNull(idxB)
 
         Column(
             modifier = Modifier
@@ -501,33 +496,50 @@ fun SessionViewerScreen(
                             }
                         }
                     }
-                    .pointerInput(activeRecord?.sessionDir?.absolutePath, focusMapBitmap, canRefocus, viewerMode) {
-                        detectTapGestures(
-                            onDoubleTap = {
-                                if (viewerMode != ViewerMode.COMPARE) {
-                                    zoomScale = if (zoomScale > 1.2f) 1f else 2.5f
-                                    panOffset = Offset.Zero
+                    .pointerInput(activeRecord?.sessionDir?.absolutePath, focusIndexMap, focusMapW, focusMapH, canRefocus, viewerMode) {
+                        if (viewerMode == ViewerMode.REFOCUS) {
+                            // Zero-latency single tap: NO onDoubleTap so Compose never delays 300ms
+                            detectTapGestures(
+                                onTap = { tapOffset ->
+                                    val rec = activeRecord ?: return@detectTapGestures
+                                    val fMap = focusIndexMap ?: return@detectTapGestures
+                                    if (canRefocus && focusMapW > 0 && focusMapH > 0 && size.width > 0 && size.height > 0) {
+                                        val cx = size.width / 2f
+                                        val cy = size.height / 2f
+                                        val nx = (((tapOffset.x - cx - panOffset.x) / zoomScale + cx) / size.width).coerceIn(0f, 1f)
+                                        val ny = (((tapOffset.y - cy - panOffset.y) / zoomScale + cy) / size.height).coerceIn(0f, 1f)
+                                        val planeIdx = lookupModePlaneIndex(fMap, focusMapW, focusMapH, nx, ny, rec.metadata.frameCount)
+                                        targetPlanePos = planeIdx.toFloat()
+                                        tappedDiopter = rec.metadata.diopters.getOrElse(planeIdx) { 0f }
+                                        tapReticle = tapOffset
+                                    }
                                 }
-                            },
-                            onTap = { tapOffset ->
-                                val rec = activeRecord ?: return@detectTapGestures
-                                val fmap = focusMapBitmap
-                                if (canRefocus && fmap != null && viewerMode != ViewerMode.COMPARE && size.width > 0 && size.height > 0) {
-                                    val cx = size.width / 2f
-                                    val cy = size.height / 2f
-                                    val nx = (((tapOffset.x - cx - panOffset.x) / zoomScale + cx) / size.width).coerceIn(0f, 1f)
-                                    val ny = (((tapOffset.y - cy - panOffset.y) / zoomScale + cy) / size.height).coerceIn(0f, 1f)
-                                    val (mapNx, mapNy) = unrotateNorm(nx, ny, rec.metadata.rotationDegrees)
-                                    val px = (mapNx * (fmap.width - 1)).toInt().coerceIn(0, fmap.width - 1)
-                                    val py = (mapNy * (fmap.height - 1)).toInt().coerceIn(0, fmap.height - 1)
-                                    val planeIdx = (fmap.getPixel(px, py) and 0xFF).coerceIn(0, rec.metadata.frameCount - 1)
-                                    viewerMode = ViewerMode.REFOCUS
-                                    targetPlanePos = planeIdx.toFloat()
-                                    tappedDiopter = rec.metadata.diopters.getOrElse(planeIdx) { 0f }
-                                    tapReticle = tapOffset
+                            )
+                        } else {
+                            detectTapGestures(
+                                onDoubleTap = {
+                                    if (viewerMode != ViewerMode.COMPARE) {
+                                        zoomScale = if (zoomScale > 1.2f) 1f else 2.5f
+                                        panOffset = Offset.Zero
+                                    }
+                                },
+                                onTap = { tapOffset ->
+                                    val rec = activeRecord ?: return@detectTapGestures
+                                    val fMap = focusIndexMap ?: return@detectTapGestures
+                                    if (canRefocus && viewerMode == ViewerMode.ALL_IN_FOCUS && focusMapW > 0 && focusMapH > 0 && size.width > 0 && size.height > 0) {
+                                        val cx = size.width / 2f
+                                        val cy = size.height / 2f
+                                        val nx = (((tapOffset.x - cx - panOffset.x) / zoomScale + cx) / size.width).coerceIn(0f, 1f)
+                                        val ny = (((tapOffset.y - cy - panOffset.y) / zoomScale + cy) / size.height).coerceIn(0f, 1f)
+                                        val planeIdx = lookupModePlaneIndex(fMap, focusMapW, focusMapH, nx, ny, rec.metadata.frameCount)
+                                        viewerMode = ViewerMode.REFOCUS
+                                        targetPlanePos = planeIdx.toFloat()
+                                        tappedDiopter = rec.metadata.diopters.getOrElse(planeIdx) { 0f }
+                                        tapReticle = tapOffset
+                                    }
                                 }
-                            }
-                        )
+                            )
+                        }
                     },
                 contentAlignment = Alignment.Center
             ) {
@@ -560,11 +572,11 @@ fun SessionViewerScreen(
                                 } ?: CircularProgressIndicator(color = c.accent)
                             }
                             ViewerMode.REFOCUS -> {
-                                if (bmpA != null && !bmpA.isRecycled) {
-                                    Image(bmpA.asImageBitmap(), "Refocus plane $idxA", contentScale = ContentScale.Fit, modifier = Modifier.fillMaxSize())
-                                    if (bmpB != null && !bmpB.isRecycled && idxB != idxA && frac > 0.01f) {
+                                if (bmpA != null) {
+                                    Image(bmpA, "Refocus plane $idxA", contentScale = ContentScale.Fit, modifier = Modifier.fillMaxSize())
+                                    if (bmpB != null && idxB != idxA && frac > 0.01f) {
                                         Image(
-                                            bmpB.asImageBitmap(),
+                                            bmpB,
                                             "Refocus plane $idxB",
                                             contentScale = ContentScale.Fit,
                                             modifier = Modifier.fillMaxSize().alpha(frac)
@@ -577,8 +589,8 @@ fun SessionViewerScreen(
                                 }
                             }
                             ViewerMode.COMPARE -> {
-                                bmpA?.takeIf { !it.isRecycled }?.let {
-                                    Image(it.asImageBitmap(), "Plane", contentScale = ContentScale.Fit, modifier = Modifier.fillMaxSize())
+                                bmpA?.let {
+                                    Image(it, "Plane", contentScale = ContentScale.Fit, modifier = Modifier.fillMaxSize())
                                 }
                                 mergedBitmap?.takeIf { !it.isRecycled }?.let {
                                     Image(
@@ -813,6 +825,121 @@ private fun InfoRow(label: String, value: String) {
         Text(label, style = MaterialTheme.typography.labelSmall, color = c.textSecondary)
         Text(value, style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Medium, color = c.textPrimary)
     }
+}
+
+private data class FocusMapData(val data: ByteArray, val width: Int, val height: Int)
+
+private fun sampleFocusMapToByteArray(
+    fmap: Bitmap,
+    rotationDegrees: Int,
+    frameCount: Int,
+    targetW: Int
+): FocusMapData? {
+    if (fmap.width <= 0 || fmap.height <= 0 || frameCount <= 0) return null
+    val rot = ((rotationDegrees % 360) + 360) % 360
+    val srcW = if (rot == 90 || rot == 270) fmap.height else fmap.width
+    val srcH = if (rot == 90 || rot == 270) fmap.width else fmap.height
+    val w = targetW.coerceAtMost(srcW).coerceAtLeast(16)
+    val h = ((w.toLong() * srcH) / srcW).toInt().coerceAtLeast(16)
+    val out = ByteArray(w * h)
+    val maxIdx = (frameCount - 1).coerceAtLeast(0)
+    for (y in 0 until h) {
+        val ny = y.toFloat() / (h - 1).coerceAtLeast(1)
+        for (x in 0 until w) {
+            val nx = x.toFloat() / (w - 1).coerceAtLeast(1)
+            val (mx, my) = unrotateNorm(nx, ny, rot)
+            val px = (mx * (fmap.width - 1)).toInt().coerceIn(0, fmap.width - 1)
+            val py = (my * (fmap.height - 1)).toInt().coerceIn(0, fmap.height - 1)
+            out[y * w + x] = (fmap.getPixel(px, py) and 0xFF).coerceIn(0, maxIdx).toByte()
+        }
+    }
+    return FocusMapData(out, w, h)
+}
+
+private fun computeFocusIndexMap(frames: List<Bitmap>, targetW: Int): FocusMapData? {
+    val first = frames.firstOrNull() ?: return null
+    val n = frames.size
+    if (n < 2 || first.width <= 0 || first.height <= 0) return null
+    val w = targetW.coerceAtMost(first.width).coerceAtLeast(16)
+    val h = ((w.toLong() * first.height) / first.width).toInt().coerceAtLeast(16)
+    val size = w * h
+    val bestScore = FloatArray(size) { -1f }
+    val bestIdx = ByteArray(size)
+    val pixels = IntArray(size)
+    val gray = FloatArray(size)
+    val grad = FloatArray(size)
+
+    for (fIdx in 0 until n) {
+        val src = frames[fIdx]
+        if (src.isRecycled) continue
+        val scaled = Bitmap.createScaledBitmap(src, w, h, true)
+        scaled.getPixels(pixels, 0, w, 0, 0, w, h)
+        if (scaled !== src) scaled.recycle()
+        for (i in 0 until size) {
+            val p = pixels[i]
+            val r = (p shr 16) and 0xFF
+            val g = (p shr 8) and 0xFF
+            val b = p and 0xFF
+            gray[i] = 0.299f * r + 0.587f * g + 0.114f * b
+        }
+        // 3x3 Laplacian magnitude
+        for (y in 1 until h - 1) {
+            val row = y * w
+            for (x in 1 until w - 1) {
+                val i = row + x
+                val lap = 4f * gray[i] - gray[i - 1] - gray[i + 1] - gray[i - w] - gray[i + w]
+                grad[i] = kotlin.math.abs(lap)
+            }
+        }
+        // 5x5 box average into bestScore / bestIdx
+        for (y in 2 until h - 2) {
+            for (x in 2 until w - 2) {
+                var sum = 0f
+                for (dy in -2..2) {
+                    val row = (y + dy) * w
+                    for (dx in -2..2) {
+                        sum += grad[row + x + dx]
+                    }
+                }
+                val idx = y * w + x
+                if (sum > bestScore[idx]) {
+                    bestScore[idx] = sum
+                    bestIdx[idx] = fIdx.toByte()
+                }
+            }
+        }
+    }
+    return FocusMapData(bestIdx, w, h)
+}
+
+private fun lookupModePlaneIndex(
+    map: ByteArray,
+    mapW: Int,
+    mapH: Int,
+    normX: Float,
+    normY: Float,
+    frameCount: Int
+): Int {
+    if (frameCount <= 1 || mapW <= 0 || mapH <= 0) return 0
+    val cx = (normX * (mapW - 1)).toInt().coerceIn(0, mapW - 1)
+    val cy = (normY * (mapH - 1)).toInt().coerceIn(0, mapH - 1)
+    val counts = IntArray(frameCount)
+    var bestIdx = (map[cy * mapW + cx].toInt() and 0xFF).coerceIn(0, frameCount - 1)
+    var bestCount = 0
+    for (dy in -1..1) {
+        val y = (cy + dy).coerceIn(0, mapH - 1)
+        val row = y * mapW
+        for (dx in -1..1) {
+            val x = (cx + dx).coerceIn(0, mapW - 1)
+            val idx = (map[row + x].toInt() and 0xFF).coerceIn(0, frameCount - 1)
+            val c = ++counts[idx]
+            if (c > bestCount) {
+                bestCount = c
+                bestIdx = idx
+            }
+        }
+    }
+    return bestIdx
 }
 
 private fun unrotateNorm(nx: Float, ny: Float, rotationDegrees: Int): Pair<Float, Float> {

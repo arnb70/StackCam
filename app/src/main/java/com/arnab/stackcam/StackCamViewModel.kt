@@ -13,6 +13,7 @@ import com.arnab.stackcam.camera.CalibrationManager
 import com.arnab.stackcam.camera.Camera2BracketingManager
 import com.arnab.stackcam.camera.CameraCalibrationInfo
 import com.arnab.stackcam.camera.CameraModule
+import com.arnab.stackcam.camera.SensorProfile
 import com.arnab.stackcam.storage.GallerySaver
 import com.arnab.stackcam.storage.SessionMetadata
 import com.arnab.stackcam.storage.SessionRecord
@@ -60,6 +61,10 @@ data class StackUiState(
     val availableModules: List<CameraModule> = emptyList(),
     val selectedModuleId: String? = null,
     val activeCameraLabel: String = "",
+    val sensorProfileBadge: String = "",
+    val supportsHiResMode: Boolean = false,
+    val isHiResEnabled: Boolean = false,
+    val hiResLabel: String? = null,
     val rangePickerStep: RangePickerStep = RangePickerStep.OFF,
     val aiStatusLabel: String = "Off",
     val nativeEngineReady: Boolean = false,
@@ -113,6 +118,7 @@ class StackCamViewModel(application: Application) : AndroidViewModel(application
 
     private val _uiState = MutableStateFlow(StackUiState(deviceTierLabel = deviceTier.summaryLabel))
     val uiState: StateFlow<StackUiState> = _uiState.asStateFlow()
+    private val userOverrodeFrameCountByLens = mutableMapOf<String, Boolean>()
 
     init {
         refreshSessions()
@@ -235,7 +241,11 @@ class StackCamViewModel(application: Application) : AndroidViewModel(application
         selectedModuleId: String? = null,
         activeCameraLabel: String = "",
         isFixedFocusLens: Boolean = minFocusDistance <= 0f,
-        resetFocusRange: Boolean = false
+        resetFocusRange: Boolean = false,
+        sensorProfile: SensorProfile = SensorProfile.DEFAULT_MAIN,
+        supportsHiResMode: Boolean = false,
+        isHiResEnabled: Boolean = false,
+        hiResLabel: String? = null
     ) {
         val safeMax = max(0f, minFocusDistance)
         val existingDark = CalibrationManager.loadDarkFrameMeta(getApplication())
@@ -247,6 +257,12 @@ class StackCamViewModel(application: Application) : AndroidViewModel(application
                 else -> state.nearDiopter.coerceIn(0f, safeMax)
             }
             val initializedFar = if (isFixedFocusLens || resetFocusRange) 0f else state.farDiopter.coerceIn(0f, safeMax)
+            val lensKey = selectedModuleId ?: state.selectedModuleId ?: "default"
+            val nextFrameCount = if (userOverrodeFrameCountByLens[lensKey] == true) {
+                state.focusFrameCount
+            } else {
+                sensorProfile.defaultFocusFrameCount
+            }
             state.copy(
                 minFocusDistance = safeMax,
                 supportsManualControl = supportsManualControl,
@@ -258,6 +274,11 @@ class StackCamViewModel(application: Application) : AndroidViewModel(application
                 availableModules = if (availableModules.isNotEmpty()) availableModules else state.availableModules,
                 selectedModuleId = selectedModuleId ?: state.selectedModuleId,
                 activeCameraLabel = activeCameraLabel.ifBlank { state.activeCameraLabel },
+                sensorProfileBadge = sensorProfile.badgeText,
+                supportsHiResMode = supportsHiResMode,
+                isHiResEnabled = if (supportsHiResMode) isHiResEnabled else false,
+                hiResLabel = hiResLabel,
+                focusFrameCount = nextFrameCount,
                 nativeEngineReady = nativeEngineReady,
                 nearDiopter = initializedNear,
                 farDiopter = initializedFar,
@@ -380,8 +401,17 @@ class StackCamViewModel(application: Application) : AndroidViewModel(application
         _uiState.update { it.copy(farDiopter = value.coerceIn(0f, it.minFocusDistance)) }
     }
 
+    fun toggleHiRes(cameraManager: Camera2BracketingManager) {
+        val state = _uiState.value
+        if (state.isBusy || !state.supportsHiResMode) return
+        val next = !state.isHiResEnabled
+        _uiState.update { it.copy(isHiResEnabled = next) }
+        cameraManager.setHiResEnabled(next)
+    }
+
     fun setFocusFrameCount(count: Int) {
         if (_uiState.value.isBusy) return
+        _uiState.value.selectedModuleId?.let { userOverrodeFrameCountByLens[it] = true }
         _uiState.update { it.copy(focusFrameCount = count.coerceIn(3, 15)) }
     }
 
@@ -605,6 +635,7 @@ class StackCamViewModel(application: Application) : AndroidViewModel(application
                 val primaryTimings = LongArray(4)
                 val secondaryTimings = LongArray(4)
 
+                val profile = cameraManager.activeSensorProfile
                 if (isPureHdr) {
                     _uiState.update { it.copy(processingState = ProcessingState.Merging("Merging HDR stack...")) }
                     prefix = "STACK_HDR"
@@ -642,7 +673,10 @@ class StackCamViewModel(application: Application) : AndroidViewModel(application
                             focusMapOutputPath = focusMapFile.absolutePath,
                             workerThreads = deviceTier.workerThreads,
                             highMemMode = deviceTier.isHighMemDevice,
-                            timingsOut = primaryTimings
+                            timingsOut = primaryTimings,
+                            noiseFloorScale = profile.noiseFloorScale,
+                            alignRoiMargin = profile.alignRoiMargin,
+                            maxScaleDelta = profile.maxScaleDelta
                         )
                     }
                     if (!focusOk || !focusHybridTempFile.exists() || focusHybridTempFile.length() == 0L) {
@@ -694,7 +728,10 @@ class StackCamViewModel(application: Application) : AndroidViewModel(application
                             focusMapOutputPath = focusMapFile.absolutePath,
                             workerThreads = deviceTier.workerThreads,
                             highMemMode = deviceTier.isHighMemDevice,
-                            timingsOut = primaryTimings
+                            timingsOut = primaryTimings,
+                            noiseFloorScale = profile.noiseFloorScale,
+                            alignRoiMargin = profile.alignRoiMargin,
+                            maxScaleDelta = profile.maxScaleDelta
                         )
                     }
                 }
@@ -765,7 +802,10 @@ class StackCamViewModel(application: Application) : AndroidViewModel(application
                         saveMs = saveMs,
                         peakMode = snapshot.isFocusPeakingEnabled,
                         cameraLabel = cameraManager.activeModule?.label.orEmpty(),
-                        eqFocalLength35mm = cameraManager.activeModule?.eqFocalLength35mm ?: 0f
+                        eqFocalLength35mm = cameraManager.activeModule?.eqFocalLength35mm ?: 0f,
+                        sensorProfile = profile.displayName,
+                        oisEnabled = cameraManager.supportsOis && profile.enableOis,
+                        hiResEnabled = cameraManager.isHiResEnabled
                     )
                     SessionStore.saveMetadata(sessionDir, meta)
                     sessionCommitted = true

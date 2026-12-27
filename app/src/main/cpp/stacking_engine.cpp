@@ -288,10 +288,12 @@ AlignTransformResult alignPairTransform(
     const cv::Size& fullSize,
     double scaleFactor,
     const cv::Ptr<cv::ORB>& orb,
-    const cv::Ptr<cv::BFMatcher>& matcher
+    const cv::Ptr<cv::BFMatcher>& matcher,
+    double alignRoiMargin = 0.12,
+    double maxScaleDelta = 0.10
 ) {
-    constexpr double kMinPairScale = 0.90;
-    constexpr double kMaxPairScale = 1.10;
+    const double kMinPairScale = std::max(0.75, 1.0 - maxScaleDelta);
+    const double kMaxPairScale = std::min(1.25, 1.0 + maxScaleDelta);
     constexpr double kMaxAngleDeg = 4.0;
     constexpr double kMaxShiftRatio = 0.06;
     constexpr int kMinOrbMatches = 16;
@@ -299,11 +301,21 @@ AlignTransformResult alignPairTransform(
     AlignTransformResult result;
     result.matrix3x3 = cv::Mat::eye(3, 3, CV_64F);
 
+    // Mask out outer lens-distortion corners during ORB feature extraction (critical for 119° ultrawide).
+    cv::Mat orbMask;
+    const int orbMx = std::clamp(static_cast<int>(prevGraySmall.cols * alignRoiMargin), 0, prevGraySmall.cols / 3);
+    const int orbMy = std::clamp(static_cast<int>(prevGraySmall.rows * alignRoiMargin), 0, prevGraySmall.rows / 3);
+    if (orbMx > 0 || orbMy > 0) {
+        orbMask = cv::Mat::zeros(prevGraySmall.size(), CV_8U);
+        orbMask(cv::Rect(orbMx, orbMy, prevGraySmall.cols - 2 * orbMx, prevGraySmall.rows - 2 * orbMy)).setTo(255);
+    }
+
     // 1. Primary path: ORB + RANSAC partial affine
     std::vector<cv::KeyPoint> prevKp, currKp;
     cv::Mat prevDesc, currDesc;
-    orb->detectAndCompute(prevGraySmall, cv::noArray(), prevKp, prevDesc);
-    orb->detectAndCompute(currGraySmall, cv::noArray(), currKp, currDesc);
+    orb->detectAndCompute(prevGraySmall, orbMask, prevKp, prevDesc);
+    orb->detectAndCompute(currGraySmall, orbMask, currKp, currDesc);
+    orbMask.release();
 
     if (!prevDesc.empty() && !currDesc.empty() &&
         prevKp.size() >= kMinOrbMatches && currKp.size() >= kMinOrbMatches) {
@@ -390,8 +402,8 @@ AlignTransformResult alignPairTransform(
             cv::INTER_LINEAR | cv::WARP_INVERSE_MAP, cv::BORDER_REPLICATE
         );
 
-        const int mx = prevEccF.cols / 8;
-        const int my = prevEccF.rows / 8;
+        const int mx = std::clamp(static_cast<int>(prevEccF.cols * alignRoiMargin), 0, prevEccF.cols / 3);
+        const int my = std::clamp(static_cast<int>(prevEccF.rows * alignRoiMargin), 0, prevEccF.rows / 3);
         const cv::Rect roi(mx, my, prevEccF.cols - 2 * mx, prevEccF.rows - 2 * my);
 
         cv::Mat diffId, diffEcc;
@@ -502,12 +514,18 @@ Java_com_arnab_stackcam_NativeStacker_alignAndFocusStack(
     jstring focusMapOutputPathJni,
     jint workerThreadsJni,
     jboolean highMemModeJni,
-    jlongArray timingsOutJni
+    jlongArray timingsOutJni,
+    jfloat noiseFloorScaleJni,
+    jfloat alignRoiMarginJni,
+    jfloat maxScaleDeltaJni
 ) {
     const auto tTotal = Clock::now();
     try {
         const int workerThreads = std::clamp(static_cast<int>(workerThreadsJni), 2, 6);
         const bool highMemMode = (highMemModeJni == JNI_TRUE);
+        const float noiseFloorScale = std::clamp(static_cast<float>(noiseFloorScaleJni), 0.4f, 3.0f);
+        const double alignRoiMargin = std::clamp(static_cast<double>(alignRoiMarginJni), 0.05, 0.30);
+        const double maxScaleDelta = std::clamp(static_cast<double>(maxScaleDeltaJni), 0.04, 0.20);
         cv::setNumThreads(workerThreads);
 
         const std::vector<std::string> paths = jstringArrayToVector(env, imagePaths);
@@ -519,8 +537,9 @@ Java_com_arnab_stackcam_NativeStacker_alignAndFocusStack(
         const std::string sessionPlanesDir = jstringToStdString(env, sessionPlanesDirJni);
         const std::string focusMapOutputPath = jstringToStdString(env, focusMapOutputPathJni);
 
-        LOGI("[FocusStack] start: paths=%zu threads=%d highMem=%d",
-             paths.size(), workerThreads, highMemMode ? 1 : 0);
+        LOGI("[FocusStack] start: paths=%zu threads=%d highMem=%d noiseScale=%.2f roiMargin=%.2f scaleDelta=%.2f",
+             paths.size(), workerThreads, highMemMode ? 1 : 0,
+             noiseFloorScale, alignRoiMargin, maxScaleDelta);
 
         if (paths.empty() || outPath.empty()) return JNI_FALSE;
         if (paths.size() == 1) return copyFileBinary(paths[0], outPath) ? JNI_TRUE : JNI_FALSE;
@@ -601,7 +620,8 @@ Java_com_arnab_stackcam_NativeStacker_alignAndFocusStack(
         for (size_t i = refIdx + 1; i < nFrames; ++i) {
             cv::Mat currGraySmall = makeGraySmall(frames[i]);
             AlignTransformResult pair = alignPairTransform(
-                prevGraySmall, currGraySmall, refSize, scaleFactor, orb, matcher
+                prevGraySmall, currGraySmall, refSize, scaleFactor, orb, matcher,
+                alignRoiMargin, maxScaleDelta
             );
             cumulativeAffine[i] = cumulativeAffine[i - 1] * pair.matrix3x3;
             LOGI("[FocusAlign][FWD] frame[%zu]->[%zu] method=%s inliers=%d scale=%.4f angle=%.2fdeg shift=(%.1f,%.1f)",
@@ -617,7 +637,8 @@ Java_com_arnab_stackcam_NativeStacker_alignAndFocusStack(
             for (size_t step = refIdx; step-- > 0;) {
                 cv::Mat currGraySmall = makeGraySmall(frames[step]);
                 AlignTransformResult pair = alignPairTransform(
-                    nextGraySmall, currGraySmall, refSize, scaleFactor, orb, matcher
+                    nextGraySmall, currGraySmall, refSize, scaleFactor, orb, matcher,
+                    alignRoiMargin, maxScaleDelta
                 );
                 cumulativeAffine[step] = cumulativeAffine[step + 1] * pair.matrix3x3;
                 LOGI("[FocusAlign][BWD] frame[%zu]->[%zu] method=%s inliers=%d scale=%.4f angle=%.2fdeg shift=(%.1f,%.1f)",
@@ -640,8 +661,9 @@ Java_com_arnab_stackcam_NativeStacker_alignAndFocusStack(
         for (size_t i = 0; i < nFrames; ++i) {
             if (i == refIdx) continue;
             double cumScale = 1.0, cumAngle = 0.0, cumTx = 0.0, cumTy = 0.0;
+            const double cumScaleMargin = std::min(0.25, maxScaleDelta * 1.4);
             const bool cumValid = checkAffineBounds(
-                cumulativeAffine[i], refSize, 0.85, 1.15, 8.0, 0.12,
+                cumulativeAffine[i], refSize, 1.0 - cumScaleMargin, 1.0 + cumScaleMargin, 8.0, 0.12,
                 cumScale, cumAngle, cumTx, cumTy
             );
             if (!cumValid) {
@@ -865,15 +887,16 @@ Java_com_arnab_stackcam_NativeStacker_alignAndFocusStack(
         sampledScores.clear();
 
         // Scene-adaptive noise floor, flat-contrast threshold, and softmax temperature
-        const float noiseFloor = std::max(1.0f, 0.08f * p90Score);
-        const float flatContrastThreshold = std::max(0.5f, 0.04f * p90Score);
+        // scaled per active lens SensorProfile (e.g. 1.45x ultrawide JN1, 0.85x main OV50H, 1.05x tele OV64B).
+        const float noiseFloor = std::max(1.0f, 0.08f * noiseFloorScale * p90Score);
+        const float flatContrastThreshold = std::max(0.5f, 0.04f * noiseFloorScale * p90Score);
         const float softmaxTemp = std::max(0.5f, 0.10f * p90Score);
         const float invTemp = 1.0f / softmaxTemp;
         const float uniformWeight = 1.0f / static_cast<float>(nFrames);
 
-        LOGI("[FocusStack] pyrLevels=%d scoreSize=%dx%d p90=%.3f noiseFloor=%.3f flatThr=%.3f temp=%.3f",
+        LOGI("[FocusStack] pyrLevels=%d scoreSize=%dx%d p90=%.3f noiseFloor=%.3f(x%.2f) flatThr=%.3f temp=%.3f",
              kPyramidLevels, scoreSize.width, scoreSize.height,
-             p90Score, noiseFloor, flatContrastThreshold, softmaxTemp);
+             p90Score, noiseFloor, noiseFloorScale, flatContrastThreshold, softmaxTemp);
 
         // Smooth edge-confidence gate in [0.0f, 1.0f]:
         //   0.0 where maxScore < noiseFloor or (maxScore - minScore) < flatContrastThreshold

@@ -98,6 +98,7 @@ fun StackCamScreen(
     onToggleRangePicker: () -> Unit,
     onCancelRangePicker: () -> Unit,
     onSelectCameraModule: (CameraModule) -> Unit,
+    onToggleHiRes: () -> Unit,
     onOpenCalibrationDialog: () -> Unit,
     onDismissCalibrationDialog: () -> Unit,
     onCaptureDarkFrame: () -> Unit,
@@ -142,7 +143,8 @@ fun StackCamScreen(
             uiState = uiState,
             onDismiss = onDismissCalibrationDialog,
             onCaptureDarkFrame = onCaptureDarkFrame,
-            onToggleDarkFrameSubtraction = onToggleDarkFrameSubtraction
+            onToggleDarkFrameSubtraction = onToggleDarkFrameSubtraction,
+            onToggleHiRes = onToggleHiRes
         )
     }
 
@@ -446,21 +448,59 @@ private fun CalibrationDialog(
     uiState: StackUiState,
     onDismiss: () -> Unit,
     onCaptureDarkFrame: () -> Unit,
-    onToggleDarkFrameSubtraction: (Boolean) -> Unit
+    onToggleDarkFrameSubtraction: (Boolean) -> Unit,
+    onToggleHiRes: () -> Unit
 ) {
     val info = uiState.calibrationInfo
     AlertDialog(
         onDismissRequest = onDismiss,
         containerColor = StackSurface,
         title = {
-            Text(
-                text = "Lens & Sensor Calibration",
-                color = StackTextPrimary,
-                style = MaterialTheme.typography.titleMedium
-            )
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    text = "Lens & Sensor Calibration",
+                    color = StackTextPrimary,
+                    style = MaterialTheme.typography.titleMedium
+                )
+                if (uiState.sensorProfileBadge.isNotBlank()) {
+                    Text(
+                        text = uiState.sensorProfileBadge,
+                        color = MaterialTheme.colorScheme.primary,
+                        style = MaterialTheme.typography.labelSmall
+                    )
+                }
+            }
         },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (uiState.supportsHiResMode) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            text = "Hi-Res Sensor (${uiState.hiResLabel ?: "Full"})",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = StackTextPrimary
+                        )
+                        Surface(
+                            shape = RoundedCornerShape(50),
+                            color = if (uiState.isHiResEnabled) MaterialTheme.colorScheme.primary else StackSurfaceVariant,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(50))
+                                .clickable { onToggleHiRes() }
+                        ) {
+                            Text(
+                                text = if (uiState.isHiResEnabled) "Hi-Res ON" else "Hi-Res OFF",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = if (uiState.isHiResEnabled) MaterialTheme.colorScheme.onPrimary else StackTextPrimary,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                            )
+                        }
+                    }
+                }
                 CalibrationRow("Focus Distance Cal", info.focusDistanceCalibration)
                 if (uiState.deviceTierLabel.isNotBlank()) {
                     CalibrationRow("Compute Profile", uiState.deviceTierLabel)

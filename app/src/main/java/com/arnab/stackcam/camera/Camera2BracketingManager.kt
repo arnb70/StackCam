@@ -155,6 +155,21 @@ class Camera2BracketingManager(private val context: Context) {
         private set
     var defaultMainModule: CameraModule? = null
         private set
+    var activeSensorProfile: SensorProfile = SensorProfile.DEFAULT_MAIN
+        private set
+    var supportsOis: Boolean = false
+        private set
+    var supportsDistortionHq: Boolean = false
+        private set
+    var supportsAberrationHq: Boolean = false
+        private set
+    var supportsHiResMode: Boolean = false
+        private set
+    var hiResSize: Size? = null
+        private set
+    var isHiResEnabled: Boolean = false
+        private set
+    private var defaultCaptureSize: Size = Size(4000, 3000)
     private var captureSession: CameraCaptureSession? = null
     private var activeSurfaceTexture: SurfaceTexture? = null
     private var previewSurface: Surface? = null
@@ -486,6 +501,27 @@ class Camera2BracketingManager(private val context: Context) {
         minFocusDistance = module.minFocusDistance
         rawSize = null
 
+        val oisModes = chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION) ?: IntArray(0)
+        supportsOis = oisModes.contains(CameraCharacteristics.LENS_OPTICAL_STABILIZATION_MODE_ON)
+
+        supportsDistortionHq = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            val dModes = chars.get(CameraCharacteristics.DISTORTION_CORRECTION_AVAILABLE_MODES) ?: IntArray(0)
+            dModes.contains(CameraCharacteristics.DISTORTION_CORRECTION_MODE_HIGH_QUALITY)
+        } else {
+            false
+        }
+
+        val abModes = chars.get(CameraCharacteristics.COLOR_CORRECTION_AVAILABLE_ABERRATION_MODES) ?: IntArray(0)
+        supportsAberrationHq = abModes.contains(CameraCharacteristics.COLOR_CORRECTION_ABERRATION_MODE_HIGH_QUALITY)
+
+        activeSensorProfile = SensorProfile.classify(
+            eq35mm = module.eqFocalLength35mm,
+            label = module.label,
+            hasOis = supportsOis,
+            hasDistortionCorrection = supportsDistortionHq,
+            isFixedFocus = module.isFixedFocus
+        )
+
         val shadingModes = chars.get(CameraCharacteristics.STATISTICS_INFO_AVAILABLE_LENS_SHADING_MAP_MODES)
             ?: IntArray(0)
         supportsLensShadingMap =
@@ -498,10 +534,15 @@ class Camera2BracketingManager(private val context: Context) {
             isoRange = it
         }
 
+        supportsHiResMode = false
+        hiResSize = null
+        isHiResEnabled = false
+
         val streamMap = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
         if (streamMap != null) {
             val yuvSizes = streamMap.getOutputSizes(ImageFormat.YUV_420_888)?.toList().orEmpty()
-            captureSize = chooseBestCaptureSize(yuvSizes)
+            defaultCaptureSize = chooseBestCaptureSize(yuvSizes)
+            captureSize = defaultCaptureSize
 
             val previewSizes = streamMap.getOutputSizes(SurfaceTexture::class.java)?.toList().orEmpty()
             previewSize = chooseBestPreviewSize(previewSizes, captureSize)
@@ -516,15 +557,28 @@ class Camera2BracketingManager(private val context: Context) {
             }
         }
 
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            val maxResMap = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP_MAXIMUM_RESOLUTION)
+            val maxYuv = maxResMap?.getOutputSizes(ImageFormat.YUV_420_888)
+                ?.maxByOrNull { it.width.toLong() * it.height.toLong() }
+            if (maxYuv != null &&
+                maxYuv.width.toLong() * maxYuv.height.toLong() >
+                defaultCaptureSize.width.toLong() * defaultCaptureSize.height.toLong() * 3 / 2
+            ) {
+                supportsHiResMode = true
+                hiResSize = maxYuv
+            }
+        }
+
         calibrationInfo = CalibrationManager.inspectCharacteristics(chars, supportsLensShadingMap)
         sensorOrientation = chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
         cameraIntrinsics = imuTracker.deriveIntrinsics(chars, captureSize)
 
         Log.i(
             CAM_DISCOVERY_TAG,
-            "Active module [${module.label}] id=${module.id} phys=${module.physicalId ?: "-"} " +
-                "preview=$previewSize capture=$captureSize raw=$supportsRaw:$rawSize " +
-                "minFocusD=$minFocusDistance fixedFocus=${module.isFixedFocus} orient=$sensorOrientation"
+            "Active module [${module.label}] profile=${activeSensorProfile.summaryCompact} " +
+                "ois=$supportsOis distHQ=$supportsDistortionHq abHQ=$supportsAberrationHq " +
+                "hiRes=$supportsHiResMode:$hiResSize capture=$captureSize raw=$supportsRaw:$rawSize"
         )
     }
 
@@ -898,6 +952,62 @@ class Camera2BracketingManager(private val context: Context) {
         stopBackgroundThread()
     }
 
+    fun setHiResEnabled(enabled: Boolean) {
+        if (isCapturing.get()) return
+        val wantHiRes = enabled && supportsHiResMode && hiResSize != null
+        isHiResEnabled = wantHiRes
+        captureSize = if (wantHiRes) hiResSize!! else defaultCaptureSize
+        val surface = activeSurfaceTexture ?: return
+        if (cameraDevice != null) {
+            startPreview(surface, sessionIncludesRaw, isPeakingEnabled.get())
+        }
+    }
+
+    private fun applySensorProfileToRequest(builder: CaptureRequest.Builder) {
+        val profile = activeSensorProfile
+        if (supportsOis && profile.enableOis) {
+            builder.set(
+                CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
+                CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON
+            )
+        } else if (supportsOis) {
+            builder.set(
+                CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
+                CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_OFF
+            )
+        }
+        if (profile.disableVideoEis) {
+            builder.set(
+                CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
+                CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF
+            )
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P &&
+            profile.enableDistortionCorrection && supportsDistortionHq
+        ) {
+            builder.set(
+                CaptureRequest.DISTORTION_CORRECTION_MODE,
+                CaptureRequest.DISTORTION_CORRECTION_MODE_HIGH_QUALITY
+            )
+        }
+        if (supportsAberrationHq) {
+            builder.set(
+                CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE,
+                CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE_HIGH_QUALITY
+            )
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && supportsHiResMode) {
+            builder.set(
+                CaptureRequest.SENSOR_PIXEL_MODE,
+                if (isHiResEnabled) {
+                    CaptureRequest.SENSOR_PIXEL_MODE_MAXIMUM_RESOLUTION
+                } else {
+                    CaptureRequest.SENSOR_PIXEL_MODE_DEFAULT
+                }
+            )
+        }
+    }
+
     /**
      * Immediately racks the live preview lens to [diopter] (manual focus mode)
      * so the user can visually confirm Near/Far focus endpoints before capturing.
@@ -1224,9 +1334,14 @@ class Camera2BracketingManager(private val context: Context) {
         var hybridBundle: SensorFusionBundle? = null
         try {
             // 1. Focus sweep: N frames with locked AE and AWB
+            // Telephoto/telemacro profiles use non-linear t^2 spacing (denser steps near close/high diopter)
+            // and +80ms actuator settle headroom.
+            val settleTimeoutMs = LENS_STATIONARY_TIMEOUT_MS + activeSensorProfile.settleTimeoutBonusMs
+            val nonLinearSpacing = activeSensorProfile.nonLinearDiopterSpacing
             for (step in 0 until safeCount) {
                 val t = step.toFloat() / (safeCount - 1).toFloat()
-                val focusDistance = clampedNear + (clampedFar - clampedNear) * t
+                val curvedT = if (nonLinearSpacing) t * t else t
+                val focusDistance = clampedNear + (clampedFar - clampedNear) * curvedT
 
                 val settledDeferred = CompletableDeferred<Boolean>()
                 lensSettledDeferred = settledDeferred
@@ -1234,13 +1349,14 @@ class Camera2BracketingManager(private val context: Context) {
                 val focusRequest = camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
                     addTarget(previewSurf)
                     applyLockedExposureAndWb(this, locked)
+                    applySensorProfileToRequest(this)
                     set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF)
                     set(CaptureRequest.LENS_FOCUS_DISTANCE, focusDistance)
                 }.build()
 
                 session.setRepeatingRequest(focusRequest, previewCaptureCallback, backgroundHandler)
 
-                withTimeoutOrNull(LENS_STATIONARY_TIMEOUT_MS) {
+                withTimeoutOrNull(settleTimeoutMs) {
                     settledDeferred.await()
                 }
                 lensSettledDeferred = null
@@ -1274,6 +1390,7 @@ class Camera2BracketingManager(private val context: Context) {
                         }
                     }
                     applyLockedExposureAndWb(this, locked)
+                    applySensorProfileToRequest(this)
                     set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF)
                     set(CaptureRequest.LENS_FOCUS_DISTANCE, focusDistance)
                 }.build()

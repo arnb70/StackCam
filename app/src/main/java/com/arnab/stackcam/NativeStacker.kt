@@ -60,7 +60,10 @@ object NativeStacker {
         focusMapOutputPath: String? = null,
         workerThreads: Int = 4,
         highMemMode: Boolean = false,
-        timingsOut: LongArray? = null
+        timingsOut: LongArray? = null,
+        noiseFloorScale: Float = 1.0f,
+        alignRoiMargin: Float = 0.12f,
+        maxScaleDelta: Float = 0.10f
     ): Boolean
 
     /**

@@ -65,7 +65,11 @@ class MainActivity : ComponentActivity() {
             availableModules = cameraManager.availableModules,
             selectedModuleId = cameraManager.activeModule?.selectionKey,
             activeCameraLabel = cameraManager.activeModule?.label.orEmpty(),
-            isFixedFocusLens = cameraManager.activeModule?.isFixedFocus ?: (cameraManager.minFocusDistance <= 0f)
+            isFixedFocusLens = cameraManager.activeModule?.isFixedFocus ?: (cameraManager.minFocusDistance <= 0f),
+            sensorProfile = cameraManager.activeSensorProfile,
+            supportsHiResMode = cameraManager.supportsHiResMode,
+            isHiResEnabled = cameraManager.isHiResEnabled,
+            hiResLabel = cameraManager.hiResSize?.let { "${it.width}×${it.height}" }
         )
 
         hasCameraPermission = isCameraPermissionGranted()
@@ -137,12 +141,17 @@ class MainActivity : ComponentActivity() {
                                             selectedModuleId = switched.selectionKey,
                                             activeCameraLabel = switched.label,
                                             isFixedFocusLens = switched.isFixedFocus,
-                                            resetFocusRange = true
+                                            resetFocusRange = true,
+                                            sensorProfile = cameraManager.activeSensorProfile,
+                                            supportsHiResMode = cameraManager.supportsHiResMode,
+                                            isHiResEnabled = cameraManager.isHiResEnabled,
+                                            hiResLabel = cameraManager.hiResSize?.let { "${it.width}×${it.height}" }
                                         )
                                     }
                                 }
                             )
                         },
+                        onToggleHiRes = { viewModel.toggleHiRes(cameraManager) },
                         onOpenCalibrationDialog = { viewModel.setShowCalibrationDialog(true) },
                         onDismissCalibrationDialog = { viewModel.setShowCalibrationDialog(false) },
                         onCaptureDarkFrame = { viewModel.captureMasterDarkFrame(cameraManager) },

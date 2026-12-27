@@ -37,7 +37,10 @@ data class SessionMetadata(
     val saveMs: Long = 0L,
     val peakMode: Boolean = false,
     val cameraLabel: String = "",
-    val eqFocalLength35mm: Float = 0f
+    val eqFocalLength35mm: Float = 0f,
+    val sensorProfile: String = "",
+    val oisEnabled: Boolean = false,
+    val hiResEnabled: Boolean = false
 ) {
     val lensSummary: String?
         get() = when {
@@ -78,6 +81,9 @@ data class SessionMetadata(
         put("peak_mode", peakMode)
         if (cameraLabel.isNotBlank()) put("camera_label", cameraLabel)
         if (eqFocalLength35mm > 0f) put("eq_focal_length_35mm", eqFocalLength35mm.toDouble())
+        if (sensorProfile.isNotBlank()) put("sensor_profile", sensorProfile)
+        put("ois_enabled", oisEnabled)
+        put("hi_res_enabled", hiResEnabled)
         if (rawFileNames.isNotEmpty()) {
             put("raw_files", JSONArray().apply { rawFileNames.forEach(::put) })
         }
@@ -147,7 +153,10 @@ data class SessionMetadata(
                 saveMs = json.optLong("save_ms", 0L),
                 peakMode = json.optBoolean("peak_mode", false),
                 cameraLabel = json.optString("camera_label", ""),
-                eqFocalLength35mm = json.optDouble("eq_focal_length_35mm", 0.0).toFloat()
+                eqFocalLength35mm = json.optDouble("eq_focal_length_35mm", 0.0).toFloat(),
+                sensorProfile = json.optString("sensor_profile", ""),
+                oisEnabled = json.optBoolean("ois_enabled", false),
+                hiResEnabled = json.optBoolean("hi_res_enabled", false)
             )
         }
     }

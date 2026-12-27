@@ -47,6 +47,7 @@ object NativeStacker {
      * @param focusMapOutputPath Optional path where 8-bit grayscale best-plane index map `focus_map.png` is saved.
      * @param workerThreads OpenCV worker thread count (clamped natively to `[2, 6]`).
      * @param highMemMode On >= 12 GB devices, keeps aligned frames in RAM during merge and writes planes in parallel after `merged.jpg`.
+     * @param timingsOut Optional length-4 array filled natively with `[loadMs, alignMs, mergeMs, saveMs]`.
      */
     external fun alignAndFocusStack(
         imagePaths: Array<String>,
@@ -58,11 +59,14 @@ object NativeStacker {
         sessionPlanesDir: String? = null,
         focusMapOutputPath: String? = null,
         workerThreads: Int = 4,
-        highMemMode: Boolean = false
+        highMemMode: Boolean = false,
+        timingsOut: LongArray? = null
     ): Boolean
 
     /**
      * Aligns (gyroscope/IMU homography + MTB refinement) and exposure-stacks [imagePaths] into [outputPath].
+     *
+     * @param timingsOut Optional length-4 array filled natively with `[loadMs, alignMs, mergeMs, saveMs]`.
      */
     external fun alignAndExposureStack(
         imagePaths: Array<String>,
@@ -73,6 +77,7 @@ object NativeStacker {
         shakeScores: FloatArray? = null,
         frameWeights: FloatArray? = null,
         deghostMaskPath: String? = null,
-        workerThreads: Int = 4
+        workerThreads: Int = 4,
+        timingsOut: LongArray? = null
     ): Boolean
 }

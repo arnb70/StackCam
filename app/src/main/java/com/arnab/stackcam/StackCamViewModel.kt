@@ -4,6 +4,7 @@ import android.app.Application
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
+import android.os.SystemClock
 import android.util.Log
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -41,12 +42,20 @@ sealed interface ProcessingState {
     data class Error(val message: String) : ProcessingState
 }
 
+enum class RangePickerStep {
+    OFF,
+    PICK_NEAR,
+    PICK_FAR
+}
+
 data class StackUiState(
     val minFocusDistance: Float = 0f,
     val supportsManualControl: Boolean = false,
     val supportsRaw: Boolean = false,
     val isRawEnabled: Boolean = false,
     val isAiMergeEnabled: Boolean = false,
+    val isFocusPeakingEnabled: Boolean = false,
+    val rangePickerStep: RangePickerStep = RangePickerStep.OFF,
     val aiStatusLabel: String = "Off",
     val nativeEngineReady: Boolean = false,
     val nearDiopter: Float = 0f,
@@ -277,6 +286,59 @@ class StackCamViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
+    fun toggleFocusPeaking(cameraManager: Camera2BracketingManager) {
+        val state = _uiState.value
+        if (state.isBusy) return
+        val next = !state.isFocusPeakingEnabled
+        _uiState.update { it.copy(isFocusPeakingEnabled = next) }
+        cameraManager.setFocusPeakingEnabled(next)
+    }
+
+    fun toggleRangePicker() {
+        val state = _uiState.value
+        if (state.isBusy || state.minFocusDistance <= 0f) return
+        _uiState.update {
+            it.copy(
+                rangePickerStep = if (it.rangePickerStep == RangePickerStep.OFF) {
+                    RangePickerStep.PICK_NEAR
+                } else {
+                    RangePickerStep.OFF
+                }
+            )
+        }
+    }
+
+    fun cancelRangePicker() {
+        _uiState.update { it.copy(rangePickerStep = RangePickerStep.OFF) }
+    }
+
+    fun onRangePointLocked(diopter: Float) {
+        _uiState.update { state ->
+            val clamped = diopter.coerceIn(0f, state.minFocusDistance)
+            when (state.rangePickerStep) {
+                RangePickerStep.PICK_NEAR -> state.copy(
+                    nearDiopter = clamped,
+                    rangePickerStep = RangePickerStep.PICK_FAR
+                )
+
+                RangePickerStep.PICK_FAR -> {
+                    val finalNear = max(state.nearDiopter, clamped)
+                    val finalFar = kotlin.math.min(state.nearDiopter, clamped)
+                    state.copy(
+                        nearDiopter = finalNear,
+                        farDiopter = finalFar,
+                        rangePickerStep = RangePickerStep.OFF,
+                        processingState = ProcessingState.Info(
+                            String.format(Locale.US, "Range set: %.2f D – %.2f D", finalNear, finalFar)
+                        )
+                    )
+                }
+
+                RangePickerStep.OFF -> state
+            }
+        }
+    }
+
     fun setShowCalibrationDialog(show: Boolean) {
         if (_uiState.value.isBusy && show) return
         _uiState.update { it.copy(showCalibrationDialog = show) }
@@ -432,6 +494,7 @@ class StackCamViewModel(application: Application) : AndroidViewModel(application
         _uiState.update {
             it.copy(
                 lowStorageWarningMessage = null,
+                rangePickerStep = RangePickerStep.OFF,
                 processingState = ProcessingState.Capturing(0, targetTotal, isRaw = rawActive)
             )
         }
@@ -452,6 +515,7 @@ class StackCamViewModel(application: Application) : AndroidViewModel(application
 
             try {
                 // 1. Capture frames according to unified routing
+                val tCapStart = SystemClock.elapsedRealtime()
                 val captureResult = if (isPureHdr) {
                     cameraManager.captureExposureBracket(
                         evStep = snapshot.evStep,
@@ -478,6 +542,7 @@ class StackCamViewModel(application: Application) : AndroidViewModel(application
                         }
                     }
                 }
+                val captureMs = (SystemClock.elapsedRealtime() - tCapStart).coerceAtLeast(0L)
 
                 if (captureResult.framePaths.isEmpty()) {
                     _uiState.update {
@@ -516,6 +581,8 @@ class StackCamViewModel(application: Application) : AndroidViewModel(application
                 val prefix: String
                 val mergeSucceeded: Boolean
                 val denoiseAvgIso: Int
+                val primaryTimings = LongArray(4)
+                val secondaryTimings = LongArray(4)
 
                 if (isPureHdr) {
                     _uiState.update { it.copy(processingState = ProcessingState.Merging("Merging HDR stack...")) }
@@ -532,7 +599,8 @@ class StackCamViewModel(application: Application) : AndroidViewModel(application
                             shakeScores = captureResult.shakeScores,
                             frameWeights = frameWeights,
                             deghostMaskPath = deghostMaskFile?.absolutePath,
-                            workerThreads = deviceTier.workerThreads
+                            workerThreads = deviceTier.workerThreads,
+                            timingsOut = primaryTimings
                         )
                     }
                 } else if (isHybrid &&
@@ -552,7 +620,8 @@ class StackCamViewModel(application: Application) : AndroidViewModel(application
                             sessionPlanesDir = sessionPlanesDir.absolutePath,
                             focusMapOutputPath = focusMapFile.absolutePath,
                             workerThreads = deviceTier.workerThreads,
-                            highMemMode = deviceTier.isHighMemDevice
+                            highMemMode = deviceTier.isHighMemDevice,
+                            timingsOut = primaryTimings
                         )
                     }
                     if (!focusOk || !focusHybridTempFile.exists() || focusHybridTempFile.length() == 0L) {
@@ -580,7 +649,8 @@ class StackCamViewModel(application: Application) : AndroidViewModel(application
                             shakeScores = captureResult.hybridShakeScores,
                             frameWeights = hybridWeights,
                             deghostMaskPath = deghostMaskFile?.absolutePath,
-                            workerThreads = deviceTier.workerThreads
+                            workerThreads = deviceTier.workerThreads,
+                            timingsOut = secondaryTimings
                         )
                     }
                 } else {
@@ -602,7 +672,8 @@ class StackCamViewModel(application: Application) : AndroidViewModel(application
                             sessionPlanesDir = sessionPlanesDir.absolutePath,
                             focusMapOutputPath = focusMapFile.absolutePath,
                             workerThreads = deviceTier.workerThreads,
-                            highMemMode = deviceTier.isHighMemDevice
+                            highMemMode = deviceTier.isHighMemDevice,
+                            timingsOut = primaryTimings
                         )
                     }
                 }
@@ -618,6 +689,7 @@ class StackCamViewModel(application: Application) : AndroidViewModel(application
                 aiEngine?.denoiseIfNeeded(mergedFile.absolutePath, denoiseAvgIso)
 
                 // Save to Pictures/StackCam in MediaStore (preserving existing behavior)
+                val tMediaSaveStart = SystemClock.elapsedRealtime()
                 val savedUri = withContext(Dispatchers.IO) {
                     GallerySaver.saveStackedJpeg(
                         context = appContext,
@@ -626,6 +698,7 @@ class StackCamViewModel(application: Application) : AndroidViewModel(application
                         rotationDegrees = cameraManager.sensorOrientation
                     )
                 }
+                val mediaStoreSaveMs = (SystemClock.elapsedRealtime() - tMediaSaveStart).coerceAtLeast(0L)
 
                 if (savedUri == null) {
                     _uiState.update {
@@ -633,6 +706,10 @@ class StackCamViewModel(application: Application) : AndroidViewModel(application
                     }
                     return@launch
                 }
+
+                val alignMs = primaryTimings[1] + secondaryTimings[1]
+                val mergeMs = primaryTimings[2] + secondaryTimings[2]
+                val saveMs = primaryTimings[3] + secondaryTimings[3] + mediaStoreSaveMs
 
                 // Persist merged.jpg (atomic rename/move) + meta.json inside sessions/<timestamp>/
                 withContext(Dispatchers.IO) {
@@ -660,10 +737,22 @@ class StackCamViewModel(application: Application) : AndroidViewModel(application
                         totalSizeBytes = sizeBytes,
                         rawFileNames = captureResult.sessionRawFiles,
                         rawPaths = fullRawPaths,
-                        rawSizes = fullRawSizes
+                        rawSizes = fullRawSizes,
+                        captureMs = captureMs,
+                        alignMs = alignMs,
+                        mergeMs = mergeMs,
+                        saveMs = saveMs,
+                        peakMode = snapshot.isFocusPeakingEnabled
                     )
                     SessionStore.saveMetadata(sessionDir, meta)
                     sessionCommitted = true
+                    Log.i(
+                        "StackCamPerf",
+                        "[$prefix] frames=${captureResult.framePaths.size} raw=${fullRawPaths.size} " +
+                            "peak=${snapshot.isFocusPeakingEnabled} highMem=${deviceTier.isHighMemDevice} | " +
+                            "cap=${captureMs}ms align=${alignMs}ms merge=${mergeMs}ms save=${saveMs}ms " +
+                            "total=${captureMs + alignMs + mergeMs + saveMs}ms"
+                    )
                 }
 
                 val thumbnail = withContext(Dispatchers.IO) {

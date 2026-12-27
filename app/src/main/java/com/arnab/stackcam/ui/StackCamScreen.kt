@@ -1,5 +1,6 @@
 package com.arnab.stackcam.ui
 
+import android.graphics.Bitmap
 import android.graphics.SurfaceTexture
 import android.util.Size
 import androidx.compose.animation.AnimatedVisibility
@@ -64,9 +65,12 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import com.arnab.stackcam.BuildConfig
 import com.arnab.stackcam.ProcessingState
+import com.arnab.stackcam.RangePickerStep
 import com.arnab.stackcam.StackUiState
 import com.arnab.stackcam.ui.theme.StackObsidian
 import com.arnab.stackcam.ui.theme.StackSurface
@@ -82,11 +86,16 @@ fun StackCamScreen(
     uiState: StackUiState,
     hasCameraPermission: Boolean,
     previewSize: Size,
+    peakingBitmap: Bitmap?,
+    peakingTick: Int,
     onRequestCameraPermission: () -> Unit,
     onSurfaceAvailable: (SurfaceTexture) -> Unit,
     onSurfaceDestroyed: () -> Unit,
     onToggleRaw: () -> Unit,
     onToggleAiMerge: () -> Unit,
+    onToggleFocusPeaking: () -> Unit,
+    onToggleRangePicker: () -> Unit,
+    onCancelRangePicker: () -> Unit,
     onOpenCalibrationDialog: () -> Unit,
     onDismissCalibrationDialog: () -> Unit,
     onCaptureDarkFrame: () -> Unit,
@@ -177,6 +186,7 @@ fun StackCamScreen(
                 uiState = uiState,
                 onToggleRaw = onToggleRaw,
                 onToggleAiMerge = onToggleAiMerge,
+                onToggleFocusPeaking = onToggleFocusPeaking,
                 onOpenCalibrationDialog = onOpenCalibrationDialog
             )
 
@@ -206,6 +216,8 @@ fun StackCamScreen(
                     modifier = fittedModifier,
                     hasCameraPermission = hasCameraPermission,
                     previewSize = previewSize,
+                    peakingBitmap = if (uiState.isFocusPeakingEnabled) peakingBitmap else null,
+                    peakingTick = peakingTick,
                     processingState = uiState.processingState,
                     onSurfaceAvailable = onSurfaceAvailable,
                     onSurfaceDestroyed = onSurfaceDestroyed,
@@ -223,10 +235,35 @@ fun StackCamScreen(
                 onFarDiopterChange = onFarDiopterChange,
                 onFocusFrameCountChange = onFocusFrameCountChange,
                 onHdrEnabledChange = onHdrEnabledChange,
-                onEvStepChange = onEvStepChange
+                onEvStepChange = onEvStepChange,
+                onToggleRangePicker = onToggleRangePicker
             )
 
-            Spacer(modifier = Modifier.height(14.dp))
+            AnimatedVisibility(visible = uiState.rangePickerStep != RangePickerStep.OFF) {
+                Surface(
+                    shape = RoundedCornerShape(50),
+                    color = Color(0xE62B2212),
+                    modifier = Modifier
+                        .padding(top = 8.dp)
+                        .border(1.dp, Color(0xFFFFB74D), RoundedCornerShape(50))
+                        .clip(RoundedCornerShape(50))
+                        .clickable { onCancelRangePicker() }
+                ) {
+                    Text(
+                        text = if (uiState.rangePickerStep == RangePickerStep.PICK_NEAR) {
+                            "Tap NEAR subject  ×"
+                        } else {
+                            "Tap FAR subject  ×"
+                        },
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = Color(0xFFFFCC80),
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp)
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.height(12.dp))
 
             // Shutter row: [Thumbnail]  [Shutter]  [Spacer for centering]
             Row(
@@ -260,6 +297,7 @@ private fun TopStatusBar(
     uiState: StackUiState,
     onToggleRaw: () -> Unit,
     onToggleAiMerge: () -> Unit,
+    onToggleFocusPeaking: () -> Unit,
     onOpenCalibrationDialog: () -> Unit
 ) {
     Row(
@@ -315,6 +353,25 @@ private fun TopStatusBar(
                             .size(16.dp)
                     )
                 }
+            }
+
+            // Focus peaking toggle chip (default OFF)
+            val peakBg = if (uiState.isFocusPeakingEnabled) Color(0xFF00E676) else StackSurfaceVariant
+            val peakFg = if (uiState.isFocusPeakingEnabled) Color(0xFF062112) else StackTextPrimary
+            Surface(
+                shape = RoundedCornerShape(50),
+                color = peakBg,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(50))
+                    .clickable(enabled = !uiState.isBusy) { onToggleFocusPeaking() }
+            ) {
+                Text(
+                    text = "Peak",
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.Bold,
+                    color = peakFg,
+                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp)
+                )
             }
 
             // AI toggle chip next to RAW
@@ -510,6 +567,8 @@ private fun ViewfinderArea(
     modifier: Modifier = Modifier,
     hasCameraPermission: Boolean,
     previewSize: Size,
+    peakingBitmap: Bitmap?,
+    peakingTick: Int,
     processingState: ProcessingState,
     onSurfaceAvailable: (SurfaceTexture) -> Unit,
     onSurfaceDestroyed: () -> Unit,
@@ -562,6 +621,35 @@ private fun ViewfinderArea(
                 drawLine(gridColor, Offset(thirdW * 2f, 0f), Offset(thirdW * 2f, size.height), strokeWidth = 1f)
                 drawLine(gridColor, Offset(0f, thirdH), Offset(size.width, thirdH), strokeWidth = 1f)
                 drawLine(gridColor, Offset(0f, thirdH * 2f), Offset(size.width, thirdH * 2f), strokeWidth = 1f)
+
+                // Read peakingTick so each double-buffered frame triggers crisp 60fps overlay redraw
+                val peak = if (peakingTick >= 0) peakingBitmap else null
+                if (peak != null && !peak.isRecycled && peak.width > 0 && peak.height > 0) {
+                    val viewRatio = size.width / size.height.coerceAtLeast(1f)
+                    val bmpRatio = peak.width.toFloat() / peak.height.toFloat()
+                    val srcW: Int
+                    val srcH: Int
+                    val srcX: Int
+                    val srcY: Int
+                    if (bmpRatio > viewRatio) {
+                        srcH = peak.height
+                        srcW = (srcH * viewRatio).toInt().coerceIn(1, peak.width)
+                        srcX = (peak.width - srcW) / 2
+                        srcY = 0
+                    } else {
+                        srcW = peak.width
+                        srcH = (srcW / viewRatio).toInt().coerceIn(1, peak.height)
+                        srcX = 0
+                        srcY = (peak.height - srcH) / 2
+                    }
+                    drawImage(
+                        image = peak.asImageBitmap(),
+                        srcOffset = IntOffset(srcX, srcY),
+                        srcSize = IntSize(srcW, srcH),
+                        dstOffset = IntOffset.Zero,
+                        dstSize = IntSize(size.width.toInt(), size.height.toInt())
+                    )
+                }
 
                 focusTapOffset?.let { pt ->
                     drawCircle(
@@ -661,7 +749,8 @@ private fun UnifiedStackControlDrawer(
     onFarDiopterChange: (Float) -> Unit,
     onFocusFrameCountChange: (Int) -> Unit,
     onHdrEnabledChange: (Boolean) -> Unit,
-    onEvStepChange: (Float) -> Unit
+    onEvStepChange: (Float) -> Unit,
+    onToggleRangePicker: () -> Unit
 ) {
     val enabled = !uiState.isBusy
     val maxDiopter = max(0.1f, uiState.minFocusDistance)
@@ -679,6 +768,35 @@ private fun UnifiedStackControlDrawer(
                 .padding(horizontal = 14.dp, vertical = 10.dp),
             verticalArrangement = Arrangement.spacedBy(2.dp)
         ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "Focus Range",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = StackTextSecondary
+                )
+                val pickActive = uiState.rangePickerStep != RangePickerStep.OFF
+                Surface(
+                    shape = RoundedCornerShape(50),
+                    color = if (pickActive) Color(0xFFFFB74D) else StackSurfaceVariant,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(50))
+                        .clickable(enabled = enabled && uiState.minFocusDistance > 0f) {
+                            onToggleRangePicker()
+                        }
+                ) {
+                    Text(
+                        text = if (pickActive) "Cancel Pick" else "Pick Range",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = if (pickActive) Color(0xFF1A1205) else StackTextPrimary,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 3.dp)
+                    )
+                }
+            }
             LabeledSliderRow(
                 label = "Near Focus",
                 valueText = String.format(Locale.US, "%.1f D", uiState.nearDiopter),

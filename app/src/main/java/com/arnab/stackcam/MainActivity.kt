@@ -3,6 +3,7 @@ package com.arnab.stackcam
 import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
 import android.graphics.SurfaceTexture
 import android.net.Uri
 import android.os.Bundle
@@ -14,6 +15,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.core.content.ContextCompat
@@ -29,6 +31,8 @@ class MainActivity : ComponentActivity() {
 
     private var hasCameraPermission by mutableStateOf(false)
     private var activeSurfaceTexture: SurfaceTexture? = null
+    private var peakingBitmap by mutableStateOf<Bitmap?>(null)
+    private var peakingTick by mutableIntStateOf(0)
 
     private val cameraPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -44,6 +48,12 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
 
         cameraManager = Camera2BracketingManager(this)
+        cameraManager.setFocusPeakingCallback { bmp ->
+            runOnUiThread {
+                peakingBitmap = bmp
+                peakingTick++
+            }
+        }
         val nativeReady = NativeStacker.ensureLoaded()
         viewModel.syncHardwareCapabilities(
             minFocusDistance = cameraManager.minFocusDistance,
@@ -82,6 +92,8 @@ class MainActivity : ComponentActivity() {
                         uiState = uiState,
                         hasCameraPermission = hasCameraPermission,
                         previewSize = cameraManager.previewSize,
+                        peakingBitmap = peakingBitmap,
+                        peakingTick = peakingTick,
                         onRequestCameraPermission = {
                             cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
                         },
@@ -97,6 +109,9 @@ class MainActivity : ComponentActivity() {
                         },
                         onToggleRaw = { viewModel.toggleRaw(cameraManager) },
                         onToggleAiMerge = viewModel::toggleAiMerge,
+                        onToggleFocusPeaking = { viewModel.toggleFocusPeaking(cameraManager) },
+                        onToggleRangePicker = viewModel::toggleRangePicker,
+                        onCancelRangePicker = viewModel::cancelRangePicker,
                         onOpenCalibrationDialog = { viewModel.setShowCalibrationDialog(true) },
                         onDismissCalibrationDialog = { viewModel.setShowCalibrationDialog(false) },
                         onCaptureDarkFrame = { viewModel.captureMasterDarkFrame(cameraManager) },
@@ -118,7 +133,18 @@ class MainActivity : ComponentActivity() {
                         },
                         onDismissLowStorageWarning = viewModel::dismissLowStorageWarning,
                         onOpenSessionViewer = viewModel::openSessionViewer,
-                        onTapToFocus = { x, y -> cameraManager.focusAtPoint(x, y) },
+                        onTapToFocus = { x, y ->
+                            val step = viewModel.uiState.value.rangePickerStep
+                            if (step != RangePickerStep.OFF) {
+                                cameraManager.focusAtPoint(x, y) { lockedDiopter ->
+                                    runOnUiThread {
+                                        viewModel.onRangePointLocked(lockedDiopter)
+                                    }
+                                }
+                            } else {
+                                cameraManager.focusAtPoint(x, y)
+                            }
+                        },
                         onTransientConsumed = viewModel::clearTransientState
                     )
                 }
@@ -142,6 +168,7 @@ class MainActivity : ComponentActivity() {
     private fun openCameraAndStartPreview() {
         val surface = activeSurfaceTexture ?: return
         val rawEnabled = viewModel.uiState.value.isRawEnabled
+        val peakingEnabled = viewModel.uiState.value.isFocusPeakingEnabled
         cameraManager.openCamera(
             onError = { err ->
                 runOnUiThread {
@@ -149,7 +176,11 @@ class MainActivity : ComponentActivity() {
                 }
             },
             onOpened = {
-                cameraManager.startPreview(surface, enableRawOutput = rawEnabled)
+                cameraManager.startPreview(
+                    surfaceTexture = surface,
+                    enableRawOutput = rawEnabled,
+                    enablePeakingOutput = peakingEnabled
+                )
             }
         )
     }

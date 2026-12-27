@@ -30,8 +30,26 @@ data class SessionMetadata(
     val totalSizeBytes: Long = 0L,
     val rawFileNames: List<String> = emptyList(),
     val rawPaths: List<String> = emptyList(),
-    val rawSizes: List<Long> = emptyList()
+    val rawSizes: List<Long> = emptyList(),
+    val captureMs: Long = 0L,
+    val alignMs: Long = 0L,
+    val mergeMs: Long = 0L,
+    val saveMs: Long = 0L,
+    val peakMode: Boolean = false
 ) {
+    val timingSummary: String?
+        get() {
+            if (captureMs <= 0L && alignMs <= 0L && mergeMs <= 0L && saveMs <= 0L) return null
+            return String.format(
+                Locale.US,
+                "Cap %.1fs • Align %.1fs • Merge %.1fs • Save %.1fs",
+                captureMs / 1000.0,
+                alignMs / 1000.0,
+                mergeMs / 1000.0,
+                saveMs / 1000.0
+            )
+        }
+
     fun toJson(): JSONObject = JSONObject().apply {
         put("timestamp", timestamp)
         put("frame_count", frameCount)
@@ -43,6 +61,11 @@ data class SessionMetadata(
         put("total_size_bytes", totalSizeBytes)
         mergedUri?.let { put("merged_uri", it) }
         put("rotation_degrees", rotationDegrees)
+        put("capture_ms", captureMs)
+        put("align_ms", alignMs)
+        put("merge_ms", mergeMs)
+        put("save_ms", saveMs)
+        put("peak_mode", peakMode)
         if (rawFileNames.isNotEmpty()) {
             put("raw_files", JSONArray().apply { rawFileNames.forEach(::put) })
         }
@@ -105,7 +128,12 @@ data class SessionMetadata(
                 totalSizeBytes = json.optLong("total_size_bytes", 0L),
                 rawFileNames = rawFiles,
                 rawPaths = rawPaths,
-                rawSizes = rawSizes
+                rawSizes = rawSizes,
+                captureMs = json.optLong("capture_ms", 0L),
+                alignMs = json.optLong("align_ms", 0L),
+                mergeMs = json.optLong("merge_ms", 0L),
+                saveMs = json.optLong("save_ms", 0L),
+                peakMode = json.optBoolean("peak_mode", false)
             )
         }
     }

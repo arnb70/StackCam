@@ -2,6 +2,7 @@ package com.arnab.stackcam.camera
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.graphics.Bitmap
 import android.graphics.ImageFormat
 import android.graphics.Rect
 import android.graphics.SurfaceTexture
@@ -130,7 +131,38 @@ class Camera2BracketingManager(private val context: Context) {
     private var previewSurface: Surface? = null
     private var imageReader: ImageReader? = null
     private var rawImageReader: ImageReader? = null
+    private var peakingImageReader: ImageReader? = null
     private var sessionIncludesRaw: Boolean = false
+    private var sessionIncludesPeaking: Boolean = false
+
+    private val isPeakingEnabled = AtomicBoolean(false)
+    private val peakingBusy = AtomicBoolean(false)
+    private val peakingProcessor = FocusPeakingProcessor()
+    @Volatile
+    private var peakingExecutor: ExecutorService? = null
+    @Volatile
+    private var peakingCallback: ((Bitmap?) -> Unit)? = null
+
+    private fun getPeakingExecutor(): ExecutorService {
+        val current = peakingExecutor
+        if (current != null && !current.isShutdown) return current
+        synchronized(this) {
+            val again = peakingExecutor
+            if (again != null && !again.isShutdown) return again
+            return Executors.newSingleThreadExecutor().also { peakingExecutor = it }
+        }
+    }
+
+    fun setFocusPeakingCallback(callback: ((Bitmap?) -> Unit)?) {
+        peakingCallback = callback
+    }
+
+    @Volatile
+    private var pendingAfLockCallback: ((Float) -> Unit)? = null
+    @Volatile
+    private var pendingAfLockStartMs: Long = 0L
+    @Volatile
+    private var pendingAfLockTimeoutMs: Long = 0L
 
     // Camera capabilities
     var cameraCharacteristics: CameraCharacteristics? = null
@@ -150,6 +182,8 @@ class Camera2BracketingManager(private val context: Context) {
     var isoRange: Range<Int> = Range(100, 1600)
         private set
     var previewSize: Size = Size(1440, 1080)
+        private set
+    var peakingSize: Size = Size(640, 480)
         private set
     var captureSize: Size = Size(4000, 3000)
         private set
@@ -325,6 +359,7 @@ class Camera2BracketingManager(private val context: Context) {
                     ?.toList()
                     .orEmpty()
                 previewSize = chooseBestPreviewSize(previewSizes, captureSize)
+                peakingSize = chooseBestPeakingSize(yuvSizes, captureSize)
 
                 val rawSizes = streamMap.getOutputSizes(ImageFormat.RAW_SENSOR)
                     ?.toList()
@@ -350,6 +385,17 @@ class Camera2BracketingManager(private val context: Context) {
         } catch (e: CameraAccessException) {
             Log.e(TAG, "Failed to inspect camera characteristics", e)
         }
+    }
+
+    private fun chooseBestPeakingSize(sizes: List<Size>, refSize: Size): Size {
+        if (sizes.isEmpty()) return Size(640, 480)
+        val targetRatio = refSize.width.toDouble() / max(1, refSize.height).toDouble()
+        val matchingRatio = sizes.filter { s ->
+            val r = s.width.toDouble() / max(1, s.height).toDouble()
+            abs(r - targetRatio) < 0.08 && s.width in 320..960
+        }
+        val pool = matchingRatio.ifEmpty { sizes.filter { it.width in 320..960 }.ifEmpty { sizes } }
+        return pool.minByOrNull { abs(it.width - 640) } ?: Size(640, 480)
     }
 
     private fun chooseBestCaptureSize(sizes: List<Size>): Size {
@@ -429,8 +475,13 @@ class Camera2BracketingManager(private val context: Context) {
         }
     }
 
-    fun startPreview(surfaceTexture: SurfaceTexture, enableRawOutput: Boolean = false) {
+    fun startPreview(
+        surfaceTexture: SurfaceTexture,
+        enableRawOutput: Boolean = false,
+        enablePeakingOutput: Boolean = false
+    ) {
         activeSurfaceTexture = surfaceTexture
+        isPeakingEnabled.set(enablePeakingOutput)
         val camera = cameraDevice ?: run {
             Log.w(TAG, "startPreview called before camera opened")
             return
@@ -446,6 +497,8 @@ class Camera2BracketingManager(private val context: Context) {
             clearPendingRawBuffers()
             rawImageReader?.close()
             rawImageReader = null
+            peakingImageReader?.close()
+            peakingImageReader = null
 
             surfaceTexture.setDefaultBufferSize(previewSize.width, previewSize.height)
             val previewSurf = Surface(surfaceTexture)
@@ -478,6 +531,22 @@ class Camera2BracketingManager(private val context: Context) {
             }
             sessionIncludesRaw = attachRaw
 
+            if (enablePeakingOutput) {
+                val pReader = ImageReader.newInstance(
+                    peakingSize.width,
+                    peakingSize.height,
+                    ImageFormat.YUV_420_888,
+                    2
+                ).apply {
+                    setOnImageAvailableListener(::handlePeakingImageAvailable, backgroundHandler)
+                }
+                peakingImageReader = pReader
+                outputSurfaces.add(pReader.surface)
+            } else {
+                peakingCallback?.invoke(null)
+            }
+            sessionIncludesPeaking = enablePeakingOutput
+
             @Suppress("DEPRECATION")
             camera.createCaptureSession(
                 outputSurfaces,
@@ -491,12 +560,12 @@ class Camera2BracketingManager(private val context: Context) {
                         submitAutoPreviewRequest()
                         Log.i(
                             TAG,
-                            "Session configured (preview=$previewSize, yuv=$captureSize, raw=$attachRaw)"
+                            "Session configured (preview=$previewSize, yuv=$captureSize, raw=$attachRaw, peak=$enablePeakingOutput:$peakingSize)"
                         )
                     }
 
                     override fun onConfigureFailed(session: CameraCaptureSession) {
-                        Log.e(TAG, "Capture session configuration failed (raw=$attachRaw)")
+                        Log.e(TAG, "Capture session configuration failed (raw=$attachRaw, peak=$enablePeakingOutput)")
                     }
                 },
                 backgroundHandler
@@ -507,11 +576,25 @@ class Camera2BracketingManager(private val context: Context) {
     }
 
     fun reconfigureRawOutput(enableRawOutput: Boolean) {
+        reconfigureOutputs(enableRawOutput, isPeakingEnabled.get())
+    }
+
+    fun setFocusPeakingEnabled(enabled: Boolean) {
+        isPeakingEnabled.set(enabled)
+        if (!enabled) {
+            peakingCallback?.invoke(null)
+        }
+        reconfigureOutputs(sessionIncludesRaw, enabled)
+    }
+
+    fun reconfigureOutputs(enableRawOutput: Boolean, enablePeakingOutput: Boolean) {
         val wantRaw = enableRawOutput && supportsRaw && rawSize != null
-        if (wantRaw == sessionIncludesRaw && captureSession != null) return
+        if (wantRaw == sessionIncludesRaw && enablePeakingOutput == sessionIncludesPeaking && captureSession != null) {
+            return
+        }
         val surface = activeSurfaceTexture ?: return
         if (cameraDevice != null && !isCapturing.get()) {
-            startPreview(surface, wantRaw)
+            startPreview(surface, wantRaw, enablePeakingOutput)
         }
     }
 
@@ -551,6 +634,15 @@ class Camera2BracketingManager(private val context: Context) {
         }
 
         try {
+            peakingImageReader?.close()
+        } catch (e: Exception) {
+            Log.w(TAG, "Error closing peakingImageReader", e)
+        } finally {
+            peakingImageReader = null
+            sessionIncludesPeaking = false
+        }
+
+        try {
             previewSurface?.release()
         } catch (e: Exception) {
             Log.w(TAG, "Error releasing preview surface", e)
@@ -559,9 +651,13 @@ class Camera2BracketingManager(private val context: Context) {
         }
 
         latestPreviewResult = null
+        pendingAfLockCallback = null
         lensSettledDeferred?.cancel()
         lensSettledDeferred = null
         imuTracker.stop()
+        peakingCallback?.invoke(null)
+        peakingExecutor?.shutdown()
+        peakingExecutor = null
         ioExecutor?.shutdown()
         ioExecutor = null
         stopBackgroundThread()
@@ -581,6 +677,9 @@ class Camera2BracketingManager(private val context: Context) {
         try {
             val request = camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
                 addTarget(surface)
+                if (sessionIncludesPeaking && isPeakingEnabled.get()) {
+                    peakingImageReader?.surface?.let(::addTarget)
+                }
                 set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
                 set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF)
                 set(CaptureRequest.LENS_FOCUS_DISTANCE, clamped)
@@ -596,13 +695,28 @@ class Camera2BracketingManager(private val context: Context) {
     /**
      * Triggers one-shot Camera2 tap-to-focus and AE metering at normalized portrait viewfinder
      * coordinates ([normX], [normY] in 0f..1f).
+     * When [onAfLockedDiopter] is non-null, invokes it with `CaptureResult.LENS_FOCUS_DISTANCE`
+     * once AF locks (or on a 1.2s safety timeout).
      */
-    fun focusAtPoint(normX: Float, normY: Float) {
+    fun focusAtPoint(
+        normX: Float,
+        normY: Float,
+        onAfLockedDiopter: ((Float) -> Unit)? = null
+    ) {
         if (isCapturing.get()) return
         val camera = cameraDevice ?: return
         val session = captureSession ?: return
         val surface = previewSurface ?: return
         val chars = cameraCharacteristics ?: return
+
+        if (onAfLockedDiopter != null) {
+            val now = SystemClock.elapsedRealtime()
+            pendingAfLockStartMs = now
+            pendingAfLockTimeoutMs = now + 1_200L
+            pendingAfLockCallback = onAfLockedDiopter
+        } else {
+            pendingAfLockCallback = null
+        }
 
         val activeArray = chars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE) ?: return
         val sensorOrientation = chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
@@ -632,8 +746,14 @@ class Camera2BracketingManager(private val context: Context) {
         val maxAeRegions = chars.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AE) ?: 0
 
         try {
+            val peakSurf = if (sessionIncludesPeaking && isPeakingEnabled.get()) {
+                peakingImageReader?.surface
+            } else {
+                null
+            }
             val triggerBuilder = camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
                 addTarget(surface)
+                peakSurf?.let(::addTarget)
                 set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
                 set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_AUTO)
                 if (maxAfRegions > 0) {
@@ -648,6 +768,7 @@ class Camera2BracketingManager(private val context: Context) {
 
             val repeatBuilder = camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
                 addTarget(surface)
+                peakSurf?.let(::addTarget)
                 set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
                 set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_AUTO)
                 if (maxAfRegions > 0) {
@@ -662,6 +783,7 @@ class Camera2BracketingManager(private val context: Context) {
             Log.d(TAG, "Tap-to-focus triggered at ($nx, $ny) -> sensor rect [$left,$top,$right,$bottom]")
         } catch (e: CameraAccessException) {
             Log.e(TAG, "Tap-to-focus failed", e)
+            pendingAfLockCallback = null
         }
     }
 
@@ -672,6 +794,9 @@ class Camera2BracketingManager(private val context: Context) {
         try {
             val request = camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
                 addTarget(surface)
+                if (sessionIncludesPeaking && isPeakingEnabled.get()) {
+                    peakingImageReader?.surface?.let(::addTarget)
+                }
                 set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
                 set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
                 set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
@@ -696,6 +821,47 @@ class Camera2BracketingManager(private val context: Context) {
                 if (lensState == CaptureResult.LENS_STATE_STATIONARY) {
                     deferred.complete(true)
                 }
+            }
+
+            val afCb = pendingAfLockCallback
+            if (afCb != null) {
+                val now = SystemClock.elapsedRealtime()
+                val afState = result.get(CaptureResult.CONTROL_AF_STATE)
+                val locked = afState == CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED ||
+                    afState == CaptureResult.CONTROL_AF_STATE_NOT_FOCUSED_LOCKED ||
+                    afState == CaptureResult.CONTROL_AF_STATE_PASSIVE_FOCUSED
+                val elapsed = now - pendingAfLockStartMs
+                val triggered = request.get(CaptureRequest.CONTROL_AF_TRIGGER) ==
+                    CaptureRequest.CONTROL_AF_TRIGGER_START
+                if ((locked && (triggered || elapsed >= 180L)) || now >= pendingAfLockTimeoutMs) {
+                    pendingAfLockCallback = null
+                    val diopter = (result.get(CaptureResult.LENS_FOCUS_DISTANCE) ?: 0f)
+                        .coerceIn(0f, minFocusDistance)
+                    Log.d(TAG, "AF lock readback: state=$afState elapsed=${elapsed}ms diopter=${diopter}D")
+                    afCb(diopter)
+                }
+            }
+        }
+    }
+
+    private fun handlePeakingImageAvailable(reader: ImageReader) {
+        val image = reader.acquireLatestImage() ?: return
+        if (!isPeakingEnabled.get() || isCapturing.get() || !peakingBusy.compareAndSet(false, true)) {
+            image.close()
+            return
+        }
+        val orient = sensorOrientation
+        getPeakingExecutor().execute {
+            try {
+                val bmp = peakingProcessor.process(image, orient)
+                if (isPeakingEnabled.get() && !isCapturing.get()) {
+                    peakingCallback?.invoke(bmp)
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "Focus peaking analysis skipped", e)
+            } finally {
+                runCatching { image.close() }
+                peakingBusy.set(false)
             }
         }
     }

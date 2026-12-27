@@ -719,6 +719,14 @@ fun SessionViewerScreen(
                                     style = MaterialTheme.typography.labelSmall,
                                     color = StackTextPrimary
                                 )
+                                activeRecord.metadata.timingSummary?.let { timings ->
+                                    Text(
+                                        text = timings,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.Medium,
+                                        color = MaterialTheme.colorScheme.primary
+                                    )
+                                }
                                 Text(
                                     text = "Session size: ${SessionStore.formatSizeMb(activeRecord.sizeBytes)} • All sessions: ${SessionStore.formatSizeMb(totalSessionsSizeBytes)}",
                                     style = MaterialTheme.typography.labelSmall,

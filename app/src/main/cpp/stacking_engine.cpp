@@ -10,8 +10,10 @@
 #include <vector>
 
 #define LOG_TAG "StackCamNative"
+#define PERF_TAG "StackCamPerf"
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__)
+#define PERFI(...) __android_log_print(ANDROID_LOG_INFO, PERF_TAG, __VA_ARGS__)
 
 namespace {
 
@@ -77,6 +79,19 @@ bool copyFileBinary(const std::string& srcPath, const std::string& dstPath) {
 bool saveJpeg96(const std::string& outputPath, const cv::Mat& bgrU8) {
     std::vector<int> params = {cv::IMWRITE_JPEG_QUALITY, 96};
     return cv::imwrite(outputPath, bgrU8, params);
+}
+
+void writeTimingsOut(JNIEnv* env, jlongArray timingsOut, long long loadMs, long long alignMs, long long mergeMs, long long saveMs) {
+    if (timingsOut == nullptr) return;
+    const jsize len = env->GetArrayLength(timingsOut);
+    if (len < 4) return;
+    const jlong vals[4] = {
+        static_cast<jlong>(loadMs),
+        static_cast<jlong>(alignMs),
+        static_cast<jlong>(mergeMs),
+        static_cast<jlong>(saveMs)
+    };
+    env->SetLongArrayRegion(timingsOut, 0, 4, vals);
 }
 
 std::vector<cv::Mat> loadFrames(const std::vector<std::string>& paths, cv::Size& outRefSize) {
@@ -486,7 +501,8 @@ Java_com_arnab_stackcam_NativeStacker_alignAndFocusStack(
     jstring sessionPlanesDirJni,
     jstring focusMapOutputPathJni,
     jint workerThreadsJni,
-    jboolean highMemModeJni
+    jboolean highMemModeJni,
+    jlongArray timingsOutJni
 ) {
     const auto tTotal = Clock::now();
     try {
@@ -513,8 +529,9 @@ Java_com_arnab_stackcam_NativeStacker_alignAndFocusStack(
         const auto tLoad = Clock::now();
         cv::Size refSize;
         std::vector<cv::Mat> frames = loadFrames(paths, refSize);
+        const long long loadMs = elapsedMs(tLoad);
         LOGI("[FocusStack] load: %zu frames (%dx%d) in %lld ms",
-             frames.size(), refSize.width, refSize.height, elapsedMs(tLoad));
+             frames.size(), refSize.width, refSize.height, loadMs);
 
         if (frames.empty()) return JNI_FALSE;
         if (frames.size() == 1) return saveJpeg96(outPath, frames[0]) ? JNI_TRUE : JNI_FALSE;
@@ -611,9 +628,15 @@ Java_com_arnab_stackcam_NativeStacker_alignAndFocusStack(
             nextGraySmall.release();
         }
 
-        // Single final cv::warpAffine per frame + track tightest valid inward border margin
+        // Single final cv::warpAffine per frame + track valid-overlap intersection bounding box
         int invalidMarginX = 0;
         int invalidMarginY = 0;
+        int cropLeft = 0;
+        int cropTop = 0;
+        int cropRight = refSize.width;
+        int cropBottom = refSize.height;
+        bool anyFrameWarped = false;
+
         for (size_t i = 0; i < nFrames; ++i) {
             if (i == refIdx) continue;
             double cumScale = 1.0, cumAngle = 0.0, cumTx = 0.0, cumTy = 0.0;
@@ -649,6 +672,12 @@ Java_com_arnab_stackcam_NativeStacker_alignAndFocusStack(
             invalidMarginX = std::max(invalidMarginX, static_cast<int>(std::ceil(std::max(leftIn, rightIn))));
             invalidMarginY = std::max(invalidMarginY, static_cast<int>(std::ceil(std::max(topIn, botIn))));
 
+            cropLeft = std::max(cropLeft, static_cast<int>(std::ceil(leftIn)));
+            cropTop = std::max(cropTop, static_cast<int>(std::ceil(topIn)));
+            cropRight = std::min(cropRight, refSize.width - static_cast<int>(std::ceil(rightIn)));
+            cropBottom = std::min(cropBottom, refSize.height - static_cast<int>(std::ceil(botIn)));
+            anyFrameWarped = true;
+
             cv::Mat m2x3;
             m(cv::Rect(0, 0, 3, 2)).convertTo(m2x3, CV_64F);
             cv::Mat warped;
@@ -661,12 +690,45 @@ Java_com_arnab_stackcam_NativeStacker_alignAndFocusStack(
         cumulativeAffine.clear();
         invalidMarginX = std::min(invalidMarginX, refSize.width / 8);
         invalidMarginY = std::min(invalidMarginY, refSize.height / 8);
-        LOGI("[FocusStack] align (sequential ORB+ECC ref=%zu, borderMargin=%d,%d): %lld ms",
-             refIdx, invalidMarginX, invalidMarginY, elapsedMs(tAlign));
+
+        // Compute safe valid-overlap auto-crop rectangle (reject if < 75% of original area)
+        cv::Rect validCropRect(0, 0, refSize.width, refSize.height);
+        bool useAutoCrop = false;
+        if (anyFrameWarped) {
+            constexpr int kCropPadPx = 4;
+            if (cropLeft > 0) cropLeft += kCropPadPx;
+            if (cropTop > 0) cropTop += kCropPadPx;
+            if (cropRight < refSize.width) cropRight -= kCropPadPx;
+            if (cropBottom < refSize.height) cropBottom -= kCropPadPx;
+
+            cropLeft = std::clamp(cropLeft, 0, refSize.width - 1);
+            cropTop = std::clamp(cropTop, 0, refSize.height - 1);
+            cropRight = std::clamp(cropRight, cropLeft + 1, refSize.width);
+            cropBottom = std::clamp(cropBottom, cropTop + 1, refSize.height);
+
+            const int cw = cropRight - cropLeft;
+            const int ch = cropBottom - cropTop;
+            const double areaRatio = (static_cast<double>(cw) * static_cast<double>(ch)) /
+                                     (static_cast<double>(refSize.width) * static_cast<double>(refSize.height));
+            if (areaRatio >= 0.75 && (cw < refSize.width || ch < refSize.height)) {
+                validCropRect = cv::Rect(cropLeft, cropTop, cw, ch);
+                useAutoCrop = true;
+                LOGI("[FocusStack] auto-crop enabled: [%d,%d %dx%d] (%.1f%% valid overlap)",
+                     cropLeft, cropTop, cw, ch, areaRatio * 100.0);
+            } else if (areaRatio < 0.75) {
+                LOGI("[FocusStack] auto-crop rejected (%.1f%% < 75%%) -> fallback to full frame",
+                     areaRatio * 100.0);
+            }
+        }
+
+        const long long alignMs = elapsedMs(tAlign);
+        LOGI("[FocusStack] align (sequential ORB+ECC ref=%zu, borderMargin=%d,%d, crop=%d): %lld ms",
+             refIdx, invalidMarginX, invalidMarginY, useAutoCrop ? 1 : 0, alignMs);
 
         // Standard low-RAM mode: dump aligned planes (JPEG q95) sequentially right after alignment
         // so frames can be freed aggressively during Laplacian pyramid folding.
         // High-mem mode keeps frames resident in RAM and writes planes in parallel after merged.jpg.
+        long long seqDumpMs = 0;
         if (!highMemMode && !sessionPlanesDir.empty()) {
             const auto tDump = Clock::now();
             std::vector<int> planeParams = {cv::IMWRITE_JPEG_QUALITY, 95};
@@ -674,12 +736,14 @@ Java_com_arnab_stackcam_NativeStacker_alignAndFocusStack(
             for (size_t i = 0; i < nFrames; ++i) {
                 std::snprintf(nameBuf, sizeof(nameBuf), "/plane_%02zu.jpg", i);
                 const std::string planePath = sessionPlanesDir + nameBuf;
-                if (!cv::imwrite(planePath, frames[i], planeParams)) {
+                const cv::Mat planeToSave = useAutoCrop ? frames[i](validCropRect) : frames[i];
+                if (!cv::imwrite(planePath, planeToSave, planeParams)) {
                     LOGE("[FocusStack] Failed saving aligned plane %s", planePath.c_str());
                 }
             }
+            seqDumpMs = elapsedMs(tDump);
             LOGI("[FocusStack] dump (seq q95): %zu aligned planes to %s in %lld ms",
-                 nFrames, sessionPlanesDir.c_str(), elapsedMs(tDump));
+                 nFrames, sessionPlanesDir.c_str(), seqDumpMs);
         }
 
         // 3. Dynamic pyramid depth + half-res adaptive flat-region confidence blending
@@ -752,12 +816,20 @@ Java_com_arnab_stackcam_NativeStacker_alignAndFocusStack(
         lapScratch.release();
         lapAbsScratch.release();
 
-        // Standard mode: write focus_map.png now and free immediately.
+        // Standard mode: write focus_map.png now (cropped uniformly if auto-crop active) and free immediately.
         // High-mem mode: hold bestPlaneHalf until merged.jpg finishes saving so merged.jpg returns faster.
         if (!highMemMode && !bestPlaneHalf.empty()) {
-            if (cv::imwrite(focusMapOutputPath, bestPlaneHalf)) {
+            cv::Rect mapCrop(0, 0, bestPlaneHalf.cols, bestPlaneHalf.rows);
+            if (useAutoCrop) {
+                const int mx = std::clamp(validCropRect.x / 2, 0, bestPlaneHalf.cols - 1);
+                const int my = std::clamp(validCropRect.y / 2, 0, bestPlaneHalf.rows - 1);
+                const int mw = std::clamp(validCropRect.width / 2, 1, bestPlaneHalf.cols - mx);
+                const int mh = std::clamp(validCropRect.height / 2, 1, bestPlaneHalf.rows - my);
+                mapCrop = cv::Rect(mx, my, mw, mh);
+            }
+            if (cv::imwrite(focusMapOutputPath, bestPlaneHalf(mapCrop))) {
                 LOGI("[FocusStack] saved focus_map -> %s (%dx%d)",
-                     focusMapOutputPath.c_str(), bestPlaneHalf.cols, bestPlaneHalf.rows);
+                     focusMapOutputPath.c_str(), mapCrop.width, mapCrop.height);
             } else {
                 LOGE("[FocusStack] failed saving focus_map -> %s", focusMapOutputPath.c_str());
             }
@@ -995,16 +1067,21 @@ Java_com_arnab_stackcam_NativeStacker_alignAndFocusStack(
         cv::Mat outputU8;
         result.convertTo(outputU8, CV_8UC3, 255.0);
         result.release();
+        const long long mergeMs = elapsedMs(tMerge);
         LOGI("[FocusStack] merge (adaptive [0,1] %d-level Laplacian pyramid, threads=%d): %lld ms",
-             kPyramidLevels, workerThreads, elapsedMs(tMerge));
+             kPyramidLevels, workerThreads, mergeMs);
 
         const auto tSave = Clock::now();
-        const bool saved = saveJpeg96(outPath, outputU8);
+        const cv::Mat finalToSave = useAutoCrop ? outputU8(validCropRect) : outputU8;
+        const bool saved = saveJpeg96(outPath, finalToSave);
+        const long long mergedSaveMs = elapsedMs(tSave);
         outputU8.release();
-        LOGI("[FocusStack] save(merged.jpg)=%d in %lld ms", saved ? 1 : 0, elapsedMs(tSave));
+        LOGI("[FocusStack] save(merged.jpg)=%d (%dx%d) in %lld ms",
+             saved ? 1 : 0, validCropRect.width, validCropRect.height, mergedSaveMs);
 
         // High-mem mode: write aligned preview planes (JPEG q95) in parallel + focus_map.png
         // right after merged.jpg is flushed so zero race conditions exist on meta.json/sizeBytes.
+        long long postDumpMs = 0;
         if (highMemMode && !sessionPlanesDir.empty()) {
             const auto tDump = Clock::now();
             const std::vector<int> planeParams = {cv::IMWRITE_JPEG_QUALITY, 95};
@@ -1013,28 +1090,45 @@ Java_com_arnab_stackcam_NativeStacker_alignAndFocusStack(
                 for (int idx = range.start; idx < range.end; ++idx) {
                     std::snprintf(nameBuf, sizeof(nameBuf), "/plane_%02d.jpg", idx);
                     const std::string planePath = sessionPlanesDir + nameBuf;
-                    if (!cv::imwrite(planePath, frames[static_cast<size_t>(idx)], planeParams)) {
+                    const cv::Mat& srcFrame = frames[static_cast<size_t>(idx)];
+                    const cv::Mat planeToSave = useAutoCrop ? srcFrame(validCropRect) : srcFrame;
+                    if (!cv::imwrite(planePath, planeToSave, planeParams)) {
                         LOGE("[FocusStack] Failed saving aligned plane %s", planePath.c_str());
                     }
                 }
             });
+            postDumpMs += elapsedMs(tDump);
             LOGI("[FocusStack] dump (parallel q95, threads=%d): %zu planes to %s in %lld ms",
-                 workerThreads, nFrames, sessionPlanesDir.c_str(), elapsedMs(tDump));
+                 workerThreads, nFrames, sessionPlanesDir.c_str(), postDumpMs);
         }
         frames.clear();
 
         if (!bestPlaneHalf.empty()) {
             const auto tMap = Clock::now();
-            if (cv::imwrite(focusMapOutputPath, bestPlaneHalf)) {
+            cv::Rect mapCrop(0, 0, bestPlaneHalf.cols, bestPlaneHalf.rows);
+            if (useAutoCrop) {
+                const int mx = std::clamp(validCropRect.x / 2, 0, bestPlaneHalf.cols - 1);
+                const int my = std::clamp(validCropRect.y / 2, 0, bestPlaneHalf.rows - 1);
+                const int mw = std::clamp(validCropRect.width / 2, 1, bestPlaneHalf.cols - mx);
+                const int mh = std::clamp(validCropRect.height / 2, 1, bestPlaneHalf.rows - my);
+                mapCrop = cv::Rect(mx, my, mw, mh);
+            }
+            if (cv::imwrite(focusMapOutputPath, bestPlaneHalf(mapCrop))) {
+                const long long mapMs = elapsedMs(tMap);
+                postDumpMs += mapMs;
                 LOGI("[FocusStack] saved focus_map -> %s (%dx%d) in %lld ms",
-                     focusMapOutputPath.c_str(), bestPlaneHalf.cols, bestPlaneHalf.rows, elapsedMs(tMap));
+                     focusMapOutputPath.c_str(), mapCrop.width, mapCrop.height, mapMs);
             } else {
                 LOGE("[FocusStack] failed saving focus_map -> %s", focusMapOutputPath.c_str());
             }
             bestPlaneHalf.release();
         }
 
-        LOGI("[FocusStack] total=%lld ms", elapsedMs(tTotal));
+        const long long totalSaveMs = mergedSaveMs + seqDumpMs + postDumpMs;
+        writeTimingsOut(env, timingsOutJni, loadMs, alignMs, mergeMs, totalSaveMs);
+        PERFI("[FocusStack] frames=%zu threads=%d highMem=%d crop=%d | load=%lldms align=%lldms merge=%lldms save=%lldms total=%lldms",
+              nFrames, workerThreads, highMemMode ? 1 : 0, useAutoCrop ? 1 : 0,
+              loadMs, alignMs, mergeMs, totalSaveMs, elapsedMs(tTotal));
         return saved ? JNI_TRUE : JNI_FALSE;
     } catch (const cv::Exception& e) {
         LOGE("OpenCV exception in alignAndFocusStack: %s", e.what());
@@ -1057,7 +1151,8 @@ Java_com_arnab_stackcam_NativeStacker_alignAndExposureStack(
     jfloatArray shakeScoresArray,
     jfloatArray frameWeightsArray,
     jstring deghostMaskPathJni,
-    jint workerThreadsJni
+    jint workerThreadsJni,
+    jlongArray timingsOutJni
 ) {
     const auto tTotal = Clock::now();
     try {
@@ -1081,8 +1176,9 @@ Java_com_arnab_stackcam_NativeStacker_alignAndExposureStack(
         const auto tLoad = Clock::now();
         cv::Size refSize;
         std::vector<cv::Mat> frames = loadFrames(paths, refSize);
+        const long long loadMs = elapsedMs(tLoad);
         LOGI("[ExposureStack] load: %zu frames (%dx%d) mode=%d in %lld ms",
-             frames.size(), refSize.width, refSize.height, static_cast<int>(mode), elapsedMs(tLoad));
+             frames.size(), refSize.width, refSize.height, static_cast<int>(mode), loadMs);
 
         if (frames.empty()) return JNI_FALSE;
         if (frames.size() == 1) return saveJpeg96(outPath, frames[0]) ? JNI_TRUE : JNI_FALSE;
@@ -1152,7 +1248,8 @@ Java_com_arnab_stackcam_NativeStacker_alignAndExposureStack(
         }
         refGrayImu.release();
         refGray.release();
-        LOGI("[ExposureStack] align: %lld ms", elapsedMs(tAlign));
+        const long long alignMs = elapsedMs(tAlign);
+        LOGI("[ExposureStack] align: %lld ms", alignMs);
 
         cv::Mat deghostMaskF;
         cv::Mat bestRefCopy;
@@ -1251,10 +1348,14 @@ Java_com_arnab_stackcam_NativeStacker_alignAndExposureStack(
         deghostMaskF.release();
         bestRefCopy.release();
 
+        const long long mergeMs = elapsedMs(tMerge);
         const auto tSave = Clock::now();
         const bool saved = saveJpeg96(outPath, outputU8);
-        LOGI("[ExposureStack] save=%d in %lld ms | total=%lld ms",
-             saved ? 1 : 0, elapsedMs(tSave), elapsedMs(tTotal));
+        const long long saveMs = elapsedMs(tSave);
+        writeTimingsOut(env, timingsOutJni, loadMs, alignMs, mergeMs, saveMs);
+        PERFI("[ExposureStack] frames=%zu mode=%d threads=%d | load=%lldms align=%lldms merge=%lldms save=%lldms total=%lldms",
+              paths.size(), static_cast<int>(mode), workerThreads,
+              loadMs, alignMs, mergeMs, saveMs, elapsedMs(tTotal));
         return saved ? JNI_TRUE : JNI_FALSE;
     } catch (const cv::Exception& e) {
         LOGE("OpenCV exception in alignAndExposureStack: %s", e.what());

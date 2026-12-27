@@ -635,6 +635,7 @@ class StackCamViewModel(application: Application) : AndroidViewModel(application
                     val fullRawPaths = captureResult.sessionRawFiles.map { name ->
                         File(sessionRawDir, name).absolutePath
                     }
+                    val fullRawSizes = fullRawPaths.map { path -> File(path).length() }
                     val sizeBytes = SessionStore.computeFolderSizeBytes(sessionDir)
                     val meta = SessionMetadata(
                         timestamp = sessionTimestamp,
@@ -648,7 +649,8 @@ class StackCamViewModel(application: Application) : AndroidViewModel(application
                         rotationDegrees = cameraManager.sensorOrientation,
                         totalSizeBytes = sizeBytes,
                         rawFileNames = captureResult.sessionRawFiles,
-                        rawPaths = fullRawPaths
+                        rawPaths = fullRawPaths,
+                        rawSizes = fullRawSizes
                     )
                     SessionStore.saveMetadata(sessionDir, meta)
                     sessionCommitted = true

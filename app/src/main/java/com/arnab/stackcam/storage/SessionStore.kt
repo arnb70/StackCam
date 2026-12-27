@@ -29,7 +29,8 @@ data class SessionMetadata(
     val rotationDegrees: Int = 90,
     val totalSizeBytes: Long = 0L,
     val rawFileNames: List<String> = emptyList(),
-    val rawPaths: List<String> = emptyList()
+    val rawPaths: List<String> = emptyList(),
+    val rawSizes: List<Long> = emptyList()
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
         put("timestamp", timestamp)
@@ -47,6 +48,9 @@ data class SessionMetadata(
         }
         if (rawPaths.isNotEmpty()) {
             put("raw_paths", JSONArray().apply { rawPaths.forEach(::put) })
+        }
+        if (rawSizes.isNotEmpty()) {
+            put("raw_sizes", JSONArray().apply { rawSizes.forEach(::put) })
         }
     }
 
@@ -76,6 +80,14 @@ data class SessionMetadata(
                     }
                 }
             }
+            val rawSizesArr = json.optJSONArray("raw_sizes")
+            val rawSizes = buildList {
+                if (rawSizesArr != null) {
+                    for (i in 0 until rawSizesArr.length()) {
+                        add(rawSizesArr.optLong(i, 0L))
+                    }
+                }
+            }
             return SessionMetadata(
                 timestamp = json.optString("timestamp", ""),
                 frameCount = json.optInt("frame_count", diopters.size),
@@ -92,7 +104,8 @@ data class SessionMetadata(
                 rotationDegrees = json.optInt("rotation_degrees", 90),
                 totalSizeBytes = json.optLong("total_size_bytes", 0L),
                 rawFileNames = rawFiles,
-                rawPaths = rawPaths
+                rawPaths = rawPaths,
+                rawSizes = rawSizes
             )
         }
     }

@@ -21,6 +21,7 @@ import com.arnab.stackcam.storage.GallerySaver
 import com.arnab.stackcam.storage.SessionMetadata
 import com.arnab.stackcam.storage.SessionRecord
 import com.arnab.stackcam.storage.SessionStore
+import com.arnab.stackcam.util.CrashLogger
 import com.arnab.stackcam.util.DeviceTier
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -310,6 +311,14 @@ class StackCamViewModel(application: Application) : AndroidViewModel(application
             } else {
                 sensorProfile.defaultFocusFrameCount
             }
+            CrashLogger.updateRuntimeState(
+                lensId = lensKey,
+                resolutionLabel = resolutionOptions.firstOrNull { it.tier == selectedResolutionTier }?.let {
+                    "${it.megapixels}MP (${it.yuvSize.width}x${it.yuvSize.height})"
+                },
+                isRaw = if (supportsRaw) state.isRawEnabled else false,
+                isHdr = if (isFixedFocusLens) true else state.isHdrEnabled
+            )
             state.copy(
                 minFocusDistance = safeMax,
                 supportsManualControl = supportsManualControl,
@@ -639,6 +648,10 @@ class StackCamViewModel(application: Application) : AndroidViewModel(application
             var sessionCommitted = false
 
             try {
+                CrashLogger.breadcrumb(
+                    "Capture start: lens=${snapshot.activeCameraLabel} res=${snapshot.selectedResolutionTier} " +
+                        "frames=$targetTotal raw=$rawActive hdr=${snapshot.isHdrEnabled}"
+                )
                 // 1. Capture frames according to unified routing
                 val tCapStart = SystemClock.elapsedRealtime()
                 val captureResult = if (isPureHdr) {
@@ -993,7 +1006,7 @@ class StackCamViewModel(application: Application) : AndroidViewModel(application
                     )
                 }
             } catch (e: Exception) {
-                Log.e(TAG, "Capture/stack pipeline failed", e)
+                CrashLogger.logError(TAG, "Capture/stack pipeline failed", e)
                 _uiState.update {
                     it.copy(processingState = ProcessingState.Error(e.message ?: "Unexpected error"))
                 }

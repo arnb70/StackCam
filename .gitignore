@@ -35,6 +35,7 @@ obj/
 # Logs & crash reports
 *.log
 hs_err_pid*
+crash_logs/*.txt
 
 # Temporary image caches & raw capture buffers
 temp_images/

@@ -1,6 +1,7 @@
 package com.arnab.stackcam
 
 import android.util.Log
+import com.arnab.stackcam.util.CrashLogger
 
 /**
  * JNI bridge to the native C++ OpenCV stacking engine (`libstacking_engine.so`).
@@ -32,9 +33,10 @@ object NativeStacker {
             }
             System.loadLibrary("stacking_engine")
             librariesLoaded = true
+            CrashLogger.breadcrumb("JNI stacking_engine loaded")
             true
         } catch (e: UnsatisfiedLinkError) {
-            Log.e(TAG, "Failed to load native stacking libraries", e)
+            CrashLogger.logError(TAG, "Failed to load native stacking libraries", e)
             false
         }
     }

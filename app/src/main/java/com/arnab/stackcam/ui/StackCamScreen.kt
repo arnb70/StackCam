@@ -66,6 +66,7 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -78,6 +79,7 @@ import com.arnab.stackcam.RangePickerStep
 import com.arnab.stackcam.StackUiState
 import com.arnab.stackcam.camera.CameraModule
 import com.arnab.stackcam.camera.ResolutionTier
+import com.arnab.stackcam.util.CrashLogger
 import com.arnab.stackcam.ui.theme.StackObsidian
 import com.arnab.stackcam.ui.theme.StackSurface
 import com.arnab.stackcam.ui.theme.StackSurfaceVariant
@@ -622,6 +624,60 @@ private fun CalibrationDialog(
                                     checked = uiState.useDarkFrameSubtraction,
                                     onCheckedChange = onToggleDarkFrameSubtraction
                                 )
+                            }
+                        }
+                    }
+                }
+
+                // Persistent Crash Logs section
+                val ctx = LocalContext.current
+                var crashSummary by remember { mutableStateOf(CrashLogger.getLatestCrashSummary(ctx)) }
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = StackSurfaceVariant,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.padding(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(
+                            text = "Crash Logs",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = StackTextPrimary
+                        )
+                        Text(
+                            text = crashSummary ?: "No crashes recorded",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (crashSummary != null) Color(0xFFFCA5A5) else StackTextSecondary,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        if (crashSummary != null) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                TextButton(
+                                    onClick = { CrashLogger.copyLatestToClipboard(ctx) },
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Text("Copy Log", maxLines = 1, color = StackTextPrimary)
+                                }
+                                TextButton(
+                                    onClick = { CrashLogger.shareLatest(ctx) },
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Text("Share Log", maxLines = 1, color = StackTextPrimary)
+                                }
+                                TextButton(
+                                    onClick = {
+                                        CrashLogger.clearLogs(ctx)
+                                        crashSummary = null
+                                    }
+                                ) {
+                                    Text("Clear", color = Color(0xFFF87171))
+                                }
                             }
                         }
                     }

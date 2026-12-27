@@ -31,6 +31,7 @@ import android.util.Range
 import android.util.Size
 import android.view.Surface
 import com.arnab.stackcam.storage.GallerySaver
+import com.arnab.stackcam.util.CrashLogger
 import com.arnab.stackcam.util.DeviceTier
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
@@ -813,12 +814,13 @@ class Camera2BracketingManager(private val context: Context) {
         if (isCapturing.get()) return
         val surface = activeSurfaceTexture ?: return
         val previous = activeModule
+        CrashLogger.breadcrumb("switchCamera -> ${module.label} (${module.selectionKey})")
         closeCamera()
 
         try {
             loadModuleCapabilities(module)
         } catch (e: Exception) {
-            Log.e(CAM_DISCOVERY_TAG, "Failed loading capabilities for ${module.label}", e)
+            CrashLogger.logError(CAM_DISCOVERY_TAG, "Failed loading capabilities for ${module.label}", e)
             val fallback = defaultMainModule ?: previous
             if (fallback != null) {
                 runCatching { loadModuleCapabilities(fallback) }
@@ -1844,7 +1846,7 @@ class Camera2BracketingManager(private val context: Context) {
                 }
             }
         } catch (e: CameraAccessException) {
-            Log.e(TAG, "Focus bracket failed", e)
+            CrashLogger.logError(TAG, "Focus bracket failed", e)
         } finally {
             // Wait for any async RAW DNG writes to finish flushing before returning paths for meta.json
             if (useRaw && pendingRawIoWrites.get() > 0) {

@@ -112,4 +112,12 @@ object NativeStacker {
         workerThreads: Int = 4,
         timingsOut: LongArray? = null
     ): Boolean
+
+    /** Writes a 16-bit LinearRaw DNG 1.4 file (`merged_stack.dng`) from [jpegPath]. */
+    external fun writeLinearDngFromJpeg(
+        jpegPath: String,
+        outputDngPath: String,
+        cameraModel: String,
+        orientationDeg: Int
+    ): Boolean
 }

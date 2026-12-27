@@ -239,7 +239,20 @@ class Camera2BracketingManager(private val context: Context) {
 
     fun setRollAngleCallback(cb: ((Float) -> Unit)?) {
         imuTracker.onRollDegreesChanged = cb
-        if (cb != null) imuTracker.startHorizonListener() else imuTracker.stopHorizonListener()
+        if (cb != null || imuTracker.onHorizonChanged != null) {
+            imuTracker.startHorizonListener()
+        } else {
+            imuTracker.stopHorizonListener()
+        }
+    }
+
+    fun setHorizonCallback(cb: ((HorizonState) -> Unit)?) {
+        imuTracker.onHorizonChanged = cb
+        if (cb != null || imuTracker.onRollDegreesChanged != null) {
+            imuTracker.startHorizonListener()
+        } else {
+            imuTracker.stopHorizonListener()
+        }
     }
 
     fun setHistogramEnabled(enabled: Boolean) {
@@ -910,19 +923,25 @@ class Camera2BracketingManager(private val context: Context) {
             val outputSurfaces = mutableListOf(previewSurf, yuvReader.surface)
 
             if (attachRaw) {
-                val rSize = rawSize!!
-                val rReader = ImageReader.newInstance(
-                    rSize.width,
-                    rSize.height,
-                    ImageFormat.RAW_SENSOR,
-                    deviceTier.rawMaxImages
-                ).apply {
-                    setOnImageAvailableListener(::handleRawImageAvailable, backgroundHandler)
+                val rSize = rawSize
+                if (rSize != null) {
+                    val rReader = ImageReader.newInstance(
+                        rSize.width,
+                        rSize.height,
+                        ImageFormat.RAW_SENSOR,
+                        deviceTier.rawMaxImages
+                    ).apply {
+                        setOnImageAvailableListener(::handleRawImageAvailable, backgroundHandler)
+                    }
+                    rawImageReader = rReader
+                    outputSurfaces.add(rReader.surface)
+                    sessionIncludesRaw = true
+                } else {
+                    sessionIncludesRaw = false
                 }
-                rawImageReader = rReader
-                outputSurfaces.add(rReader.surface)
+            } else {
+                sessionIncludesRaw = false
             }
-            sessionIncludesRaw = attachRaw
 
             val wantAnalysis = enablePeakingOutput || isHistogramEnabled.get()
             val sessionPreviewSurf = previewSurf
@@ -1080,6 +1099,11 @@ class Camera2BracketingManager(private val context: Context) {
         latestPreviewResult = null
         pendingAfLockCallback = null
         flashMode = FlashMode.OFF
+        activeSingleFrameDeferred?.let { if (!it.isCompleted) it.complete(null) }
+        activeSingleFrameDeferred = null
+        activeBurstDeferred?.let { if (!it.isCompleted) it.complete(emptyList()) }
+        activeBurstDeferred = null
+        isCapturing.set(false)
         lensSettledDeferred?.cancel()
         lensSettledDeferred = null
         imuTracker.stop()
@@ -2280,6 +2304,19 @@ class Camera2BracketingManager(private val context: Context) {
 
     private fun handleRawImageAvailable(reader: ImageReader) {
         val rawImage = reader.acquireNextImage() ?: return
+        if (!isCapturing.get()) {
+            runCatching { rawImage.close() }
+            return
+        }
+        val maxKeep = (deviceTier.rawMaxImages - 1).coerceAtLeast(1)
+        while (pendingRawImages.size >= maxKeep) {
+            val oldestKey = pendingRawImages.keys.minOrNull() ?: break
+            pendingRawImages.remove(oldestKey)?.let { stale ->
+                runCatching { stale.close() }
+            }
+            pendingRawResults.remove(oldestKey)
+            pendingRawFileNames.remove(oldestKey)
+        }
         val timestamp = rawImage.timestamp
         pendingRawImages[timestamp] = rawImage
         tryFlushMatchedRaw(timestamp)

@@ -29,13 +29,12 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.hapticfeedback.HapticFeedbackType
-import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.arnab.stackcam.ui.LocalStackHaptics
 
 @Composable
 fun TactilePillButton(
@@ -49,7 +48,7 @@ fun TactilePillButton(
     contentPadding: PaddingValues = PaddingValues(horizontal = 12.dp)
 ) {
     val c = LocalStackColors.current
-    val haptic = LocalHapticFeedback.current
+    val haptics = LocalStackHaptics.current
     val interactionSource = remember { MutableInteractionSource() }
     val isPressed by interactionSource.collectIsPressedAsState()
     val scale by animateFloatAsState(if (isPressed) 0.95f else 1f, label = "pillScale")
@@ -95,7 +94,7 @@ fun TactilePillButton(
                 interactionSource = interactionSource,
                 indication = null
             ) {
-                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                haptics.buttonClick()
                 onClick()
             }
             .padding(contentPadding),
@@ -121,7 +120,7 @@ fun TactileCircleButton(
     content: @Composable () -> Unit
 ) {
     val c = LocalStackColors.current
-    val haptic = LocalHapticFeedback.current
+    val haptics = LocalStackHaptics.current
     val interactionSource = remember { MutableInteractionSource() }
     val isPressed by interactionSource.collectIsPressedAsState()
     val scale by animateFloatAsState(if (isPressed) 0.94f else 1f, label = "circleScale")
@@ -162,7 +161,7 @@ fun TactileCircleButton(
                 interactionSource = interactionSource,
                 indication = null
             ) {
-                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                haptics.buttonClick()
                 onClick()
             },
         contentAlignment = Alignment.Center
@@ -179,7 +178,7 @@ fun TactileSwitch(
     enabled: Boolean = true
 ) {
     val c = LocalStackColors.current
-    val haptic = LocalHapticFeedback.current
+    val haptics = LocalStackHaptics.current
     val thumbBias by animateFloatAsState(if (checked) 1f else 0f, label = "switchBias")
 
     Box(
@@ -190,8 +189,9 @@ fun TactileSwitch(
             .background(if (checked) c.buttonSurface else c.trackWell)
             .border(1.dp, c.surfaceBorder, RoundedCornerShape(50))
             .clickable(enabled = enabled) {
-                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                onCheckedChange(!checked)
+                val next = !checked
+                haptics.toggleSwitch(next)
+                onCheckedChange(next)
             }
             .padding(3.dp)
     ) {

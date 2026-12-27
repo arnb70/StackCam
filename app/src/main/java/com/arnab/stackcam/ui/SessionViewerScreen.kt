@@ -38,6 +38,8 @@ import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Share
+import androidx.compose.material.icons.rounded.Star
+import androidx.compose.material.icons.rounded.StarBorder
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -87,6 +89,7 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.core.content.FileProvider
 import com.arnab.stackcam.ProcessingState
+import com.arnab.stackcam.storage.RawStorageManager
 import com.arnab.stackcam.storage.SessionRecord
 import com.arnab.stackcam.storage.SessionStore
 import com.arnab.stackcam.ui.theme.LocalStackColors
@@ -139,18 +142,24 @@ fun SessionViewerScreen(
     sessions: List<SessionRecord>,
     selectedIndex: Int,
     totalSessionsSizeBytes: Long,
+    peakingSensitivity: Int = 1,
     processingState: ProcessingState,
     deviceTier: DeviceTier,
     onSelectSession: (Int) -> Unit,
     onBack: () -> Unit,
     onDeleteSession: (SessionRecord) -> Unit,
+    onToggleStar: (SessionRecord) -> Unit = {},
+    onCompactKeepMergedRaw: (SessionRecord) -> Unit = {},
+    onCompactToJpgOnly: (SessionRecord) -> Unit = {},
     onExportMergedCopy: (SessionRecord) -> Unit,
     onExportRefocusedCopy: (SessionRecord, Float) -> Unit,
+    onExportSelectedRangeJpg: (SessionRecord, Int, Int) -> Unit = { r, s, _ -> onExportRefocusedCopy(r, s.toFloat()) },
     onExportFocusRackMp4: (SessionRecord) -> Unit,
     onOpenSystemGallery: (Uri?) -> Unit,
     onTransientConsumed: () -> Unit
 ) {
     val c = LocalStackColors.current
+    val haptics = LocalStackHaptics.current
     val context = LocalContext.current
     val snackbarHostState = remember { SnackbarHostState() }
     val activeRecord = sessions.getOrNull(selectedIndex.coerceIn(0, max(0, sessions.lastIndex)))
@@ -158,13 +167,20 @@ fun SessionViewerScreen(
 
     var viewerMode by remember(activeRecord?.sessionDir?.name) { mutableStateOf(ViewerMode.ALL_IN_FOCUS) }
     var targetPlanePos by remember(activeRecord?.sessionDir?.name) { mutableFloatStateOf(0f) }
+    var startIdx by remember(activeRecord?.sessionDir?.name) { mutableIntStateOf(0) }
+    var endIdx by remember(activeRecord?.sessionDir?.name) { mutableIntStateOf(0) }
     var splitRatio by remember(activeRecord?.sessionDir?.name) { mutableFloatStateOf(0.5f) }
     var showDeleteConfirm by remember { mutableStateOf(false) }
     var showInfoSheet by remember { mutableStateOf(false) }
+    var showStorageSheet by remember { mutableStateOf(false) }
+    var isPeakingEnabled by remember { mutableStateOf(false) }
+    var peakingOverlay by remember { mutableStateOf<ImageBitmap?>(null) }
+    var selectiveStackBitmap by remember(activeRecord?.sessionDir?.name) { mutableStateOf<ImageBitmap?>(null) }
 
     var mergedBitmap by remember(activeRecord?.sessionDir?.name) { mutableStateOf<Bitmap?>(null) }
     var previewRawBitmaps by remember(activeRecord?.sessionDir?.name) { mutableStateOf<List<Bitmap>>(emptyList()) }
     var previewBitmaps by remember(activeRecord?.sessionDir?.name) { mutableStateOf<List<ImageBitmap>>(emptyList()) }
+    var sharpnessMaps by remember(activeRecord?.sessionDir?.name) { mutableStateOf<List<FloatArray>>(emptyList()) }
     var focusIndexMap by remember(activeRecord?.sessionDir?.name) { mutableStateOf<ByteArray?>(null) }
     var focusMapW by remember(activeRecord?.sessionDir?.name) { mutableIntStateOf(0) }
     var focusMapH by remember(activeRecord?.sessionDir?.name) { mutableIntStateOf(0) }
@@ -188,10 +204,12 @@ fun SessionViewerScreen(
     LaunchedEffect(processingState) {
         when (processingState) {
             is ProcessingState.Info -> {
+                haptics.confirmSuccess()
                 snackbarHostState.showSnackbar(processingState.message)
                 onTransientConsumed()
             }
             is ProcessingState.Error -> {
+                haptics.destructiveReject()
                 snackbarHostState.showSnackbar(processingState.message)
                 onTransientConsumed()
             }
@@ -212,7 +230,12 @@ fun SessionViewerScreen(
             SessionStore.decodeMergedBitmap(rec.mergedFile, rec.metadata.rotationDegrees, previewMaxEdge)
         }
         mergedBitmap = loadedMerged
-        if (rec.metadata.frameCount > 0) targetPlanePos = (rec.metadata.frameCount / 2).toFloat()
+        if (rec.metadata.frameCount > 0) {
+            val mid = rec.metadata.frameCount / 2
+            targetPlanePos = mid.toFloat()
+            startIdx = mid
+            endIdx = mid
+        }
 
         // 1. Pre-cache ALL aligned preview frames as screen-resolution ImageBitmaps (max 1600px) in parallel
         if (rec.metadata.frameCount >= 2 && rec.planeFile(0).exists()) {
@@ -236,7 +259,7 @@ fun SessionViewerScreen(
             previewRawBitmaps = validRaw
             previewBitmaps = validRaw.map { it.asImageBitmap() }
 
-            // 2. Precompute compact O(1) ByteArray focus-index lookup map (240 x proportional H)
+            // 2. Precompute compact O(1) ByteArray focus-index lookup map (240 x proportional H) + sharpness maps
             val mapResult = withContext(Dispatchers.Default) {
                 if (rec.focusMapFile.exists()) {
                     val fmap = BitmapFactory.decodeFile(rec.focusMapFile.absolutePath)
@@ -261,7 +284,42 @@ fun SessionViewerScreen(
                 focusMapW = mapResult.width
                 focusMapH = mapResult.height
             }
+            sharpnessMaps = withContext(Dispatchers.Default) {
+                computeSharpnessMaps(validRaw, mapW = 160)
+            }
         }
+    }
+
+    // Live selective-DoF preview when startIdx < endIdx
+    LaunchedEffect(viewerMode, startIdx, endIdx, previewRawBitmaps, sharpnessMaps) {
+        if (viewerMode != ViewerMode.REFOCUS || startIdx >= endIdx || previewRawBitmaps.isEmpty()) {
+            selectiveStackBitmap = null
+            return@LaunchedEffect
+        }
+        val stacked = withContext(Dispatchers.Default) {
+            buildSelectiveStackPreview(previewRawBitmaps, sharpnessMaps, startIdx, endIdx)
+        }
+        selectiveStackBitmap = stacked?.asImageBitmap()
+    }
+
+    // Live Focus Peaking overlay (transparent ARGB_8888, #C8FF3D at ~85% alpha; never baked into exports)
+    LaunchedEffect(isPeakingEnabled, viewerMode, startIdx, endIdx, mergedBitmap, previewRawBitmaps, selectiveStackBitmap, peakingSensitivity) {
+        if (!isPeakingEnabled) {
+            peakingOverlay = null
+            return@LaunchedEffect
+        }
+        val srcBmp: Bitmap? = when (viewerMode) {
+            ViewerMode.ALL_IN_FOCUS -> mergedBitmap
+            ViewerMode.REFOCUS, ViewerMode.COMPARE -> previewRawBitmaps.getOrNull(startIdx)
+        }
+        if (srcBmp == null || srcBmp.isRecycled) {
+            peakingOverlay = null
+            return@LaunchedEffect
+        }
+        val overlay = withContext(Dispatchers.Default) {
+            computePeakingOverlay(srcBmp, peakingSensitivity)
+        }
+        peakingOverlay = overlay?.asImageBitmap()
     }
 
     LaunchedEffect(sessions) {
@@ -335,6 +393,72 @@ fun SessionViewerScreen(
                     ) {
                         Text("Delete & Free $reclaimLabel", fontWeight = FontWeight.SemiBold)
                     }
+                }
+            }
+        }
+    }
+
+    // One-tap Compact Session Storage Sheet
+    if (showStorageSheet && activeRecord != null) {
+        val detail = remember(activeRecord) { RawStorageManager.sessionDetail(activeRecord) }
+        val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        ModalBottomSheet(
+            onDismissRequest = { showStorageSheet = false },
+            sheetState = sheetState,
+            containerColor = c.surfaceCard,
+            contentColor = c.textPrimary
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .navigationBarsPadding()
+                    .padding(horizontal = 18.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Text("Session Storage", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold, color = c.textPrimary)
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(c.surfaceInner)
+                        .border(1.dp, c.surfaceBorder, RoundedCornerShape(14.dp))
+                        .padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    InfoRow("Source RAWs", SessionStore.formatSizeMb(detail.sourceRawBytes))
+                    InfoRow("Merged 16-bit RAW", SessionStore.formatSizeMb(detail.mergedRawBytes))
+                    InfoRow("Refocus & Final JPGs", SessionStore.formatSizeMb(detail.refocusJpgBytes))
+                    InfoRow("Total Session", SessionStore.formatSizeMb(detail.totalBytes))
+                }
+                if (detail.sourceRawBytes > 0L) {
+                    TactilePillButton(
+                        text = "Keep Merged RAW Only (Free ${SessionStore.formatSizeMb(detail.sourceRawBytes)})",
+                        isActive = true,
+                        height = 36.dp,
+                        fontSize = 11.sp,
+                        modifier = Modifier.fillMaxWidth(),
+                        onClick = {
+                            showStorageSheet = false
+                            onCompactKeepMergedRaw(activeRecord)
+                        }
+                    )
+                }
+                if (detail.sourceRawBytes + detail.mergedRawBytes > 0L) {
+                    val freeAll = detail.sourceRawBytes + detail.mergedRawBytes
+                    TactilePillButton(
+                        text = "Compact to JPG/Refocus Only (Free ${SessionStore.formatSizeMb(freeAll)})",
+                        isActive = false,
+                        height = 36.dp,
+                        fontSize = 11.sp,
+                        modifier = Modifier.fillMaxWidth(),
+                        onClick = {
+                            showStorageSheet = false
+                            onCompactToJpgOnly(activeRecord)
+                        }
+                    )
+                }
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                    TactilePillButton("Close", false, { showStorageSheet = false }, height = 32.dp)
                 }
             }
         }
@@ -448,20 +572,52 @@ fun SessionViewerScreen(
                     if (activeRecord != null) {
                         Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                             activeRecord.metadata.lensSummary?.let { SolidBadge(it) }
-                            SolidBadge(activeRecord.badgeLabel)
+                            Box(modifier = Modifier.clickable { showStorageSheet = true }) {
+                                SolidBadge(activeRecord.badgeLabel)
+                            }
                         }
                     }
                 }
                 if (activeRecord != null) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-                        TactileCircleButton(onClick = { showInfoSheet = true }, size = 32.dp) {
-                            Icon(Icons.Rounded.Info, "Info", tint = c.textPrimary, modifier = Modifier.size(16.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+                        TactilePillButton(
+                            text = "Peak",
+                            isActive = isPeakingEnabled,
+                            height = 30.dp,
+                            fontSize = 11.sp,
+                            contentPadding = PaddingValues(horizontal = 8.dp),
+                            onClick = {
+                                val next = !isPeakingEnabled
+                                haptics.toggleSwitch(next)
+                                isPeakingEnabled = next
+                            }
+                        )
+                        TactileCircleButton(
+                            onClick = {
+                                haptics.toggleSwitch(!activeRecord.metadata.isStarred)
+                                onToggleStar(activeRecord)
+                            },
+                            isActive = activeRecord.metadata.isStarred,
+                            size = 30.dp
+                        ) {
+                            Icon(
+                                imageVector = if (activeRecord.metadata.isStarred) Icons.Rounded.Star else Icons.Rounded.StarBorder,
+                                contentDescription = "Star session",
+                                tint = if (activeRecord.metadata.isStarred) c.onAccent else c.textPrimary,
+                                modifier = Modifier.size(16.dp)
+                            )
                         }
-                        TactileCircleButton(onClick = { shareSession(context, activeRecord) }, size = 32.dp) {
-                            Icon(Icons.Rounded.Share, "Share", tint = c.textPrimary, modifier = Modifier.size(16.dp))
+                        TactileCircleButton(onClick = { showInfoSheet = true }, size = 30.dp) {
+                            Icon(Icons.Rounded.Info, "Info", tint = c.textPrimary, modifier = Modifier.size(15.dp))
                         }
-                        TactileCircleButton(onClick = { showDeleteConfirm = true }, size = 32.dp) {
-                            Icon(Icons.Rounded.Delete, "Delete", tint = c.danger, modifier = Modifier.size(16.dp))
+                        TactileCircleButton(onClick = { shareSession(context, activeRecord) }, size = 30.dp) {
+                            Icon(Icons.Rounded.Share, "Share", tint = c.textPrimary, modifier = Modifier.size(15.dp))
+                        }
+                        TactileCircleButton(onClick = {
+                            haptics.destructiveReject()
+                            showDeleteConfirm = true
+                        }, size = 30.dp) {
+                            Icon(Icons.Rounded.Delete, "Delete", tint = c.danger, modifier = Modifier.size(15.dp))
                         }
                     }
                 }
@@ -509,6 +665,9 @@ fun SessionViewerScreen(
                                         val nx = (((tapOffset.x - cx - panOffset.x) / zoomScale + cx) / size.width).coerceIn(0f, 1f)
                                         val ny = (((tapOffset.y - cy - panOffset.y) / zoomScale + cy) / size.height).coerceIn(0f, 1f)
                                         val planeIdx = lookupModePlaneIndex(fMap, focusMapW, focusMapH, nx, ny, rec.metadata.frameCount)
+                                        haptics.focusLock()
+                                        startIdx = planeIdx
+                                        endIdx = planeIdx
                                         targetPlanePos = planeIdx.toFloat()
                                         tappedDiopter = rec.metadata.diopters.getOrElse(planeIdx) { 0f }
                                         tapReticle = tapOffset
@@ -532,7 +691,10 @@ fun SessionViewerScreen(
                                         val nx = (((tapOffset.x - cx - panOffset.x) / zoomScale + cx) / size.width).coerceIn(0f, 1f)
                                         val ny = (((tapOffset.y - cy - panOffset.y) / zoomScale + cy) / size.height).coerceIn(0f, 1f)
                                         val planeIdx = lookupModePlaneIndex(fMap, focusMapW, focusMapH, nx, ny, rec.metadata.frameCount)
+                                        haptics.focusLock()
                                         viewerMode = ViewerMode.REFOCUS
+                                        startIdx = planeIdx
+                                        endIdx = planeIdx
                                         targetPlanePos = planeIdx.toFloat()
                                         tappedDiopter = rec.metadata.diopters.getOrElse(planeIdx) { 0f }
                                         tapReticle = tapOffset
@@ -572,19 +734,17 @@ fun SessionViewerScreen(
                                 } ?: CircularProgressIndicator(color = c.accent)
                             }
                             ViewerMode.REFOCUS -> {
-                                if (bmpA != null) {
-                                    Image(bmpA, "Refocus plane $idxA", contentScale = ContentScale.Fit, modifier = Modifier.fillMaxSize())
-                                    if (bmpB != null && idxB != idxA && frac > 0.01f) {
-                                        Image(
-                                            bmpB,
-                                            "Refocus plane $idxB",
-                                            contentScale = ContentScale.Fit,
-                                            modifier = Modifier.fillMaxSize().alpha(frac)
-                                        )
-                                    }
+                                val selStack = if (startIdx < endIdx) selectiveStackBitmap else null
+                                if (selStack != null) {
+                                    Image(selStack, "Selective focus stack", contentScale = ContentScale.Fit, modifier = Modifier.fillMaxSize())
                                 } else {
-                                    mergedBitmap?.takeIf { !it.isRecycled }?.let {
-                                        Image(it.asImageBitmap(), "All-in-focus", contentScale = ContentScale.Fit, modifier = Modifier.fillMaxSize())
+                                    val single = previewBitmaps.getOrNull(startIdx) ?: bmpA
+                                    if (single != null) {
+                                        Image(single, "Refocus plane $startIdx", contentScale = ContentScale.Fit, modifier = Modifier.fillMaxSize())
+                                    } else {
+                                        mergedBitmap?.takeIf { !it.isRecycled }?.let {
+                                            Image(it.asImageBitmap(), "All-in-focus", contentScale = ContentScale.Fit, modifier = Modifier.fillMaxSize())
+                                        }
                                     }
                                 }
                             }
@@ -612,6 +772,18 @@ fun SessionViewerScreen(
                                     drawCircle(c.accent, radius = 14.dp.toPx(), center = Offset(x, size.height / 2f))
                                     drawCircle(c.onAccent, radius = 5.dp.toPx(), center = Offset(x, size.height / 2f))
                                 }
+                            }
+                        }
+
+                        // Live Focus Peaking Overlay (never baked into exports)
+                        if (isPeakingEnabled && viewerMode != ViewerMode.COMPARE) {
+                            peakingOverlay?.let { peakImg ->
+                                Image(
+                                    bitmap = peakImg,
+                                    contentDescription = "Focus peaking overlay",
+                                    contentScale = ContentScale.Fit,
+                                    modifier = Modifier.fillMaxSize()
+                                )
                             }
                         }
                     }
@@ -679,53 +851,20 @@ fun SessionViewerScreen(
                         }
                     }
 
-                    // Vernier Focus Slider with plane dots
+                    // Dual-Thumb Selective Focus Bracketing Bar
                     AnimatedVisibility(visible = viewerMode != ViewerMode.ALL_IN_FOCUS && canRefocus) {
-                        val diopters = activeRecord.metadata.diopters
-                        val dIdx = floor(animatedPlanePos).toInt().coerceIn(0, max(0, diopters.lastIndex))
-                        val dNext = min(dIdx + 1, max(0, diopters.lastIndex))
-                        val f = (animatedPlanePos - dIdx).coerceIn(0f, 1f)
-                        val curD = if (diopters.isNotEmpty()) diopters[dIdx] + (diopters[dNext] - diopters[dIdx]) * f else 0f
-
-                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            Column(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clip(RoundedCornerShape(14.dp))
-                                    .background(c.surfaceInner)
-                                    .border(1.dp, c.surfaceBorder, RoundedCornerShape(14.dp))
-                                    .padding(horizontal = 10.dp, vertical = 6.dp)
-                            ) {
-                                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                                    Text("Near", style = MaterialTheme.typography.labelSmall, color = c.textSecondary)
-                                    Text(
-                                        text = String.format(Locale.US, "%.2f D (%s)", curD, diopterToDistLabel(curD)),
-                                        style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
-                                        fontWeight = FontWeight.Bold,
-                                        color = c.accent
-                                    )
-                                    Text("Far", style = MaterialTheme.typography.labelSmall, color = c.textSecondary)
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            RefocusBracketSlider(
+                                startIdx = startIdx,
+                                endIdx = endIdx,
+                                frameCount = activeRecord.metadata.frameCount,
+                                diopters = activeRecord.metadata.diopters,
+                                onRangeChange = { s, e ->
+                                    startIdx = s
+                                    endIdx = e
+                                    targetPlanePos = s.toFloat()
                                 }
-                                Box(modifier = Modifier.fillMaxWidth().height(28.dp), contentAlignment = Alignment.Center) {
-                                    Canvas(modifier = Modifier.fillMaxWidth().height(10.dp)) {
-                                        val count = max(2, activeRecord.metadata.frameCount)
-                                        for (i in 0 until count) {
-                                            val x = size.width * (i.toFloat() / (count - 1))
-                                            drawCircle(c.textSecondary.copy(alpha = 0.45f), radius = 2.dp.toPx(), center = Offset(x, size.height / 2f))
-                                        }
-                                    }
-                                    Slider(
-                                        value = targetPlanePos,
-                                        onValueChange = { targetPlanePos = it },
-                                        valueRange = 0f..(activeRecord.metadata.frameCount - 1).toFloat(),
-                                        colors = SliderDefaults.colors(
-                                            thumbColor = c.accent,
-                                            activeTrackColor = c.accent,
-                                            inactiveTrackColor = c.trackWell
-                                        )
-                                    )
-                                }
-                            }
+                            )
 
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
@@ -745,7 +884,7 @@ fun SessionViewerScreen(
                                     height = 34.dp,
                                     fontSize = 11.sp,
                                     modifier = Modifier.weight(1f),
-                                    onClick = { onExportRefocusedCopy(activeRecord, animatedPlanePos) }
+                                    onClick = { onExportSelectedRangeJpg(activeRecord, startIdx, endIdx) }
                                 )
                             }
                         }
@@ -940,6 +1079,135 @@ private fun lookupModePlaneIndex(
         }
     }
     return bestIdx
+}
+
+private fun computeSharpnessMaps(frames: List<Bitmap>, mapW: Int = 160): List<FloatArray> {
+    val first = frames.firstOrNull() ?: return emptyList()
+    val w = mapW.coerceAtMost(first.width).coerceAtLeast(16)
+    val h = ((w.toLong() * first.height) / first.width).toInt().coerceAtLeast(16)
+    val size = w * h
+    val pixels = IntArray(size)
+    val gray = FloatArray(size)
+    val lap = FloatArray(size)
+    return frames.map { src ->
+        val out = FloatArray(size)
+        if (!src.isRecycled) {
+            val scaled = Bitmap.createScaledBitmap(src, w, h, true)
+            scaled.getPixels(pixels, 0, w, 0, 0, w, h)
+            if (scaled !== src) scaled.recycle()
+            for (i in 0 until size) {
+                val p = pixels[i]
+                gray[i] = 0.299f * ((p shr 16) and 0xFF) + 0.587f * ((p shr 8) and 0xFF) + 0.114f * (p and 0xFF)
+            }
+            for (y in 1 until h - 1) {
+                val row = y * w
+                for (x in 1 until w - 1) {
+                    val i = row + x
+                    lap[i] = kotlin.math.abs(4f * gray[i] - gray[i - 1] - gray[i + 1] - gray[i - w] - gray[i + w])
+                }
+            }
+            // 3x3 box smooth
+            for (y in 1 until h - 1) {
+                for (x in 1 until w - 1) {
+                    var sum = 0f
+                    for (dy in -1..1) {
+                        val r = (y + dy) * w
+                        for (dx in -1..1) sum += lap[r + x + dx]
+                    }
+                    out[y * w + x] = sum
+                }
+            }
+        }
+        out
+    }
+}
+
+private fun buildSelectiveStackPreview(
+    frames: List<Bitmap>,
+    sharpnessMaps: List<FloatArray>,
+    startIdx: Int,
+    endIdx: Int
+): Bitmap? {
+    val first = frames.getOrNull(startIdx) ?: return null
+    val lo = startIdx.coerceIn(0, frames.lastIndex)
+    val hi = endIdx.coerceIn(lo, frames.lastIndex)
+    if (lo == hi || sharpnessMaps.size != frames.size) return first
+    val w = first.width
+    val h = first.height
+    if (w <= 0 || h <= 0) return first
+    val mapW = 160.coerceAtMost(w).coerceAtLeast(16)
+    val mapH = ((mapW.toLong() * h) / w).toInt().coerceAtLeast(16)
+    val count = hi - lo + 1
+    val framePixels = Array(count) { i ->
+        IntArray(w * h).also { arr ->
+            frames[lo + i].takeIf { !it.isRecycled && it.width == w && it.height == h }
+                ?.getPixels(arr, 0, w, 0, 0, w, h)
+        }
+    }
+    val out = IntArray(w * h)
+    for (y in 0 until h) {
+        val my = ((y.toLong() * (mapH - 1)) / h.coerceAtLeast(1)).toInt().coerceIn(0, mapH - 1)
+        val mRow = my * mapW
+        val row = y * w
+        for (x in 0 until w) {
+            val mx = ((x.toLong() * (mapW - 1)) / w.coerceAtLeast(1)).toInt().coerceIn(0, mapW - 1)
+            val mIdx = mRow + mx
+            var bestK = 0
+            var bestS = -1f
+            for (k in 0 until count) {
+                val s = sharpnessMaps[lo + k][mIdx]
+                if (s > bestS) {
+                    bestS = s
+                    bestK = k
+                }
+            }
+            out[row + x] = framePixels[bestK][row + x]
+        }
+    }
+    return Bitmap.createBitmap(out, w, h, Bitmap.Config.ARGB_8888)
+}
+
+private fun computePeakingOverlay(src: Bitmap, sensitivity: Int): Bitmap? {
+    val maxEdge = 640
+    val scale = maxEdge.toFloat() / max(src.width, src.height).coerceAtLeast(1)
+    val w = (src.width * scale).toInt().coerceIn(32, src.width)
+    val h = (src.height * scale).toInt().coerceIn(32, src.height)
+    val scaled = Bitmap.createScaledBitmap(src, w, h, true)
+    val size = w * h
+    val pixels = IntArray(size)
+    val gray = FloatArray(size)
+    val mag = FloatArray(size)
+    scaled.getPixels(pixels, 0, w, 0, 0, w, h)
+    if (scaled !== src) scaled.recycle()
+
+    for (i in 0 until size) {
+        val p = pixels[i]
+        gray[i] = 0.299f * ((p shr 16) and 0xFF) + 0.587f * ((p shr 8) and 0xFF) + 0.114f * (p and 0xFF)
+    }
+    var maxMag = 0f
+    for (y in 1 until h - 1) {
+        val row = y * w
+        for (x in 1 until w - 1) {
+            val i = row + x
+            val gx = gray[i + 1] - gray[i - 1]
+            val gy = gray[i + w] - gray[i - w]
+            val m = kotlin.math.abs(gx) + kotlin.math.abs(gy)
+            mag[i] = m
+            if (m > maxMag) maxMag = m
+        }
+    }
+    val threshFrac = when (sensitivity) {
+        0 -> 0.42f // Low
+        2 -> 0.22f // High
+        else -> 0.30f // Med
+    }
+    val threshold = max(24f, maxMag * threshFrac)
+    val peakColor = 0xD8C8FF3D.toInt() // #C8FF3D at ~85% alpha
+    val out = IntArray(size)
+    for (i in 0 until size) {
+        if (mag[i] >= threshold) out[i] = peakColor
+    }
+    return Bitmap.createBitmap(out, w, h, Bitmap.Config.ARGB_8888)
 }
 
 private fun unrotateNorm(nx: Float, ny: Float, rotationDegrees: Int): Pair<Float, Float> {

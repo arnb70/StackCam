@@ -45,9 +45,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
@@ -79,7 +77,7 @@ fun KnurledFocusRangeSlider(
     modifier: Modifier = Modifier
 ) {
     val c = LocalStackColors.current
-    val haptic = LocalHapticFeedback.current
+    val haptics = LocalStackHaptics.current
     val safeMax = maxDiopter.coerceAtLeast(0.1f)
     val nearFrac = (1f - (nearDiopter.coerceIn(0f, safeMax) / safeMax)).coerceIn(0f, 1f)
     val farFrac = (1f - (farDiopter.coerceIn(0f, safeMax) / safeMax)).coerceIn(0f, 1f)
@@ -156,14 +154,29 @@ fun KnurledFocusRangeSlider(
                         }
                         activeThumb = thumb
                         currentOnDragState(true)
-                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        haptics.detentTick()
+                        var lastStepBucket = ((if (thumb == 1) currentNear else currentFar) * 4f).roundToInt()
+                        var hitEndStop = false
 
                         fun applyX(x: Float) {
-                            val diopter = ((1f - xToFrac(x)) * currentMax).coerceIn(0f, currentMax)
+                            val rawD = ((1f - xToFrac(x)) * currentMax).coerceIn(0f, currentMax)
+                            val clamped = if (thumb == 1) rawD.coerceAtLeast(currentFar) else rawD.coerceAtMost(currentNear)
+                            val atEdge = clamped <= 0.01f || clamped >= currentMax - 0.01f || abs(currentNear - currentFar) < 0.05f
+                            val bucket = (clamped * 4f).roundToInt()
+                            if (atEdge && !hitEndStop) {
+                                hitEndStop = true
+                                haptics.endStopThud()
+                            } else if (!atEdge) {
+                                hitEndStop = false
+                                if (bucket != lastStepBucket) {
+                                    lastStepBucket = bucket
+                                    haptics.detentTick()
+                                }
+                            }
                             if (thumb == 1) {
-                                currentOnNear(diopter.coerceAtLeast(currentFar))
+                                currentOnNear(clamped)
                             } else {
-                                currentOnFar(diopter.coerceAtMost(currentNear))
+                                currentOnFar(clamped)
                             }
                         }
 
@@ -253,7 +266,7 @@ fun DottedFramesSlider(
     modifier: Modifier = Modifier
 ) {
     val c = LocalStackColors.current
-    val haptic = LocalHapticFeedback.current
+    val haptics = LocalStackHaptics.current
     val minFrames = 3
     val maxFrames = 15
     val totalSteps = maxFrames - minFrames
@@ -297,7 +310,7 @@ fun DottedFramesSlider(
                             val idx = (((x - pad) / usable).coerceIn(0f, 1f) * totalSteps).roundToInt()
                             val next = (minFrames + idx).coerceIn(minFrames, maxFrames)
                             if (next != currentFrameCount) {
-                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                if (next == minFrames || next == maxFrames) haptics.endStopThud() else haptics.detentTick()
                                 currentOnFrameChange(next)
                             }
                         }
@@ -375,7 +388,7 @@ fun PhysicalShutterButton(
     modifier: Modifier = Modifier
 ) {
     val c = LocalStackColors.current
-    val haptic = LocalHapticFeedback.current
+    val haptics = LocalStackHaptics.current
     val interactionSource = remember { MutableInteractionSource() }
     val isPressed by interactionSource.collectIsPressedAsState()
     val discScale by animateFloatAsState(if (isPressed) 0.90f else 1f, label = "shutterDisc")
@@ -398,7 +411,7 @@ fun PhysicalShutterButton(
                 interactionSource = interactionSource,
                 indication = null
             ) {
-                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                haptics.shutterPress()
                 onClick()
             },
         contentAlignment = Alignment.Center
@@ -464,6 +477,187 @@ fun PhysicalShutterButton(
                 radius = rDisc,
                 center = center
             )
+        }
+    }
+}
+
+@Composable
+fun RefocusBracketSlider(
+    startIdx: Int,
+    endIdx: Int,
+    frameCount: Int,
+    diopters: List<Float>,
+    onRangeChange: (start: Int, end: Int) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val c = LocalStackColors.current
+    val haptics = LocalStackHaptics.current
+    val maxIdx = (frameCount - 1).coerceAtLeast(1)
+    val safeStart = startIdx.coerceIn(0, maxIdx)
+    val safeEnd = endIdx.coerceIn(safeStart, maxIdx)
+    val startFrac = safeStart.toFloat() / maxIdx.toFloat()
+    val endFrac = safeEnd.toFloat() / maxIdx.toFloat()
+    var activeThumb by remember { mutableIntStateOf(0) }
+
+    val curStart by rememberUpdatedState(safeStart)
+    val curEnd by rememberUpdatedState(safeEnd)
+    val curMaxIdx by rememberUpdatedState(maxIdx)
+    val curOnChange by rememberUpdatedState(onRangeChange)
+
+    val startD = diopters.getOrElse(safeStart) { 0f }
+    val endD = diopters.getOrElse(safeEnd) { startD }
+    val spanCount = (safeEnd - safeStart + 1).coerceAtLeast(1)
+
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
+            .background(c.surfaceInner)
+            .border(1.dp, c.surfaceBorder, RoundedCornerShape(14.dp))
+            .padding(horizontal = 10.dp, vertical = 8.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = if (safeStart == safeEnd) {
+                    String.format(Locale.US, "%.2f D (%s) • 1 frame", startD, formatDiopterDistance(startD))
+                } else {
+                    String.format(
+                        Locale.US,
+                        "Near %.1f D (%s) → Far %.1f D (%s) • %d frames",
+                        maxOf(startD, endD),
+                        formatDiopterDistance(maxOf(startD, endD)),
+                        minOf(startD, endD),
+                        formatDiopterDistance(minOf(startD, endD)),
+                        spanCount
+                    )
+                },
+                style = TextStyle(fontSize = 11.sp, fontWeight = FontWeight.SemiBold, fontFeatureSettings = "tnum"),
+                color = c.textPrimary
+            )
+        }
+
+        Spacer(modifier = Modifier.height(2.dp))
+
+        Canvas(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(40.dp)
+                .pointerInput(frameCount) {
+                    if (frameCount <= 1) return@pointerInput
+                    awaitEachGesture {
+                        val down = awaitFirstDown(requireUnconsumed = false)
+                        down.consume()
+
+                        val pad = 12.dp.toPx()
+                        val usable = (size.width - pad * 2f).coerceAtLeast(1f)
+                        fun xToIdx(x: Float): Int =
+                            (((x - pad) / usable).coerceIn(0f, 1f) * curMaxIdx).roundToInt().coerceIn(0, curMaxIdx)
+
+                        val downIdx = xToIdx(down.position.x)
+                        val thumb = when {
+                            curStart == curEnd -> if (downIdx <= curStart) 1 else 2
+                            abs(downIdx - curStart) <= abs(downIdx - curEnd) -> 1
+                            else -> 2
+                        }
+                        activeThumb = thumb
+                        var lastEmitted = if (thumb == 1) curStart else curEnd
+
+                        fun applyX(x: Float) {
+                            val idx = xToIdx(x)
+                            val nextStart = if (thumb == 1) idx.coerceAtMost(curEnd) else curStart
+                            val nextEnd = if (thumb == 2) idx.coerceAtLeast(curStart) else curEnd
+                            val activeVal = if (thumb == 1) nextStart else nextEnd
+                            if (activeVal != lastEmitted) {
+                                lastEmitted = activeVal
+                                if (activeVal == 0 || activeVal == curMaxIdx || nextStart == nextEnd) {
+                                    haptics.endStopThud()
+                                } else {
+                                    haptics.detentTick()
+                                }
+                                curOnChange(nextStart, nextEnd)
+                            }
+                        }
+
+                        applyX(down.position.x)
+
+                        while (true) {
+                            val event = awaitPointerEvent()
+                            val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                            if (!change.pressed) {
+                                change.consume()
+                                break
+                            }
+                            change.consume()
+                            applyX(change.position.x)
+                        }
+                        activeThumb = 0
+                    }
+                }
+        ) {
+            val pad = 12.dp.toPx()
+            val cy = size.height / 2f
+            val trackStart = pad
+            val trackEnd = size.width - pad
+            val usable = (trackEnd - trackStart).coerceAtLeast(1f)
+
+            drawLine(
+                color = c.trackWell,
+                start = Offset(trackStart, cy),
+                end = Offset(trackEnd, cy),
+                strokeWidth = 4.dp.toPx(),
+                cap = StrokeCap.Round
+            )
+            for (i in 0..maxIdx) {
+                val tx = trackStart + (i.toFloat() / maxIdx) * usable
+                drawCircle(
+                    color = if (i in safeStart..safeEnd) c.accent else c.textSecondary.copy(alpha = 0.4f),
+                    radius = 2.2.dp.toPx(),
+                    center = Offset(tx, cy)
+                )
+            }
+
+            val xS = trackStart + startFrac * usable
+            val xE = trackStart + endFrac * usable
+            if (safeStart < safeEnd) {
+                drawLine(
+                    color = c.accent,
+                    start = Offset(xS, cy),
+                    end = Offset(xE, cy),
+                    strokeWidth = 3.5.dp.toPx(),
+                    cap = StrokeCap.Round
+                )
+            }
+
+            val thumbR = 11.dp.toPx()
+            val thumbs = if (safeStart == safeEnd) listOf(Pair(1, xS)) else listOf(Pair(1, xS), Pair(2, xE))
+            thumbs.forEach { (id, cx) ->
+                val r = if (activeThumb == id) thumbR * 1.08f else thumbR
+                drawCircle(Color.Black.copy(alpha = 0.45f), r, Offset(cx, cy + 2.dp.toPx()))
+                drawCircle(c.buttonSurface, r, Offset(cx, cy))
+                drawCircle(
+                    brush = Brush.verticalGradient(
+                        listOf(c.textPrimary.copy(alpha = 0.42f), Color.Black.copy(alpha = 0.55f))
+                    ),
+                    radius = r - 0.6.dp.toPx(),
+                    center = Offset(cx, cy),
+                    style = Stroke(width = 1.2.dp.toPx())
+                )
+                val gripH = 4.5.dp.toPx()
+                val gripGap = 3.dp.toPx()
+                listOf(-gripGap, 0f, gripGap).forEach { dx ->
+                    drawLine(
+                        color = c.textSecondary.copy(alpha = 0.65f),
+                        start = Offset(cx + dx, cy - gripH),
+                        end = Offset(cx + dx, cy + gripH),
+                        strokeWidth = 1.1.dp.toPx(),
+                        cap = StrokeCap.Round
+                    )
+                }
+            }
         }
     }
 }

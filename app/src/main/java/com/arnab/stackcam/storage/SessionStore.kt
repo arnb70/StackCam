@@ -44,7 +44,8 @@ data class SessionMetadata(
     val resolutionWidth: Int = 0,
     val resolutionHeight: Int = 0,
     val resolutionMegapixels: Int = 0,
-    val isMaxResPixelMode: Boolean = false
+    val isMaxResPixelMode: Boolean = false,
+    val isStarred: Boolean = false
 ) {
     val resolutionSummary: String?
         get() = when {
@@ -104,6 +105,7 @@ data class SessionMetadata(
         if (resolutionHeight > 0) put("resolution_height", resolutionHeight)
         if (resolutionMegapixels > 0) put("resolution_megapixels", resolutionMegapixels)
         put("is_max_res_pixel_mode", isMaxResPixelMode)
+        put("is_starred", isStarred)
         if (rawFileNames.isNotEmpty()) {
             put("raw_files", JSONArray().apply { rawFileNames.forEach(::put) })
         }
@@ -180,7 +182,8 @@ data class SessionMetadata(
                 resolutionWidth = json.optInt("resolution_width", 0),
                 resolutionHeight = json.optInt("resolution_height", 0),
                 resolutionMegapixels = json.optInt("resolution_megapixels", 0),
-                isMaxResPixelMode = json.optBoolean("is_max_res_pixel_mode", false)
+                isMaxResPixelMode = json.optBoolean("is_max_res_pixel_mode", false),
+                isStarred = json.optBoolean("is_starred", false)
             )
         }
     }
@@ -214,7 +217,14 @@ data class SessionRecord(
     val badgeLabel: String
         get() {
             val mb = SessionStore.formatSizeMb(sizeBytes)
-            return if (metadata.hasRaw && rawCount > 0) "$mb • $rawCount RAW" else mb
+            val mergedDng = File(sessionDir, RawStorageManager.MERGED_DNG_FILE)
+            val hasMergedDng = mergedDng.exists() && mergedDng.length() > 0L
+            return when {
+                rawCount > 0 -> "$mb • $rawCount RAW"
+                hasMergedDng -> "$mb • 1 RAW"
+                metadata.hasRaw -> "$mb • RAW"
+                else -> "$mb • Compact"
+            }
         }
 
     fun planeFile(index: Int): File =
@@ -243,6 +253,12 @@ object SessionStore {
     // 1.5 GB preflight safety threshold for standard RAW bursts; 3.0 GB for MID/MAX max-res RAW bursts
     const val MIN_RAW_FREE_BYTES: Long = 1_536L * 1024L * 1024L
     const val MIN_MAX_RES_RAW_FREE_BYTES: Long = 3_072L * 1024L * 1024L
+
+    fun setStarred(record: SessionRecord, starred: Boolean): SessionRecord {
+        val updated = record.metadata.copy(isStarred = starred)
+        saveMetadata(record.sessionDir, updated)
+        return record.copy(metadata = updated)
+    }
 
     fun sessionsRoot(context: Context): File {
         val extBase = context.getExternalFilesDir(null)

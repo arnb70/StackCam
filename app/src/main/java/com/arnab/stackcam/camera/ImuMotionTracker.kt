@@ -11,9 +11,17 @@ import android.util.Log
 import android.util.Size
 import java.util.ArrayDeque
 import kotlin.math.abs
+import kotlin.math.atan2
+import kotlin.math.exp
 import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
+
+data class HorizonState(
+    val tiltDeg: Float = 0f,
+    val alpha: Float = 1f,
+    val isLevel: Boolean = false
+)
 
 data class ImuSample(
     val timestampNanos: Long,
@@ -44,6 +52,9 @@ class ImuMotionTracker(context: Context) : SensorEventListener {
     private val rotationSensor: Sensor? =
         sensorManager.getDefaultSensor(Sensor.TYPE_GAME_ROTATION_VECTOR)
             ?: sensorManager.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR)
+    private val gravitySensor: Sensor? =
+        sensorManager.getDefaultSensor(Sensor.TYPE_GRAVITY)
+            ?: sensorManager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
     private val gyroSensor: Sensor? = sensorManager.getDefaultSensor(Sensor.TYPE_GYROSCOPE)
 
     val hasMotionSensors: Boolean
@@ -67,17 +78,23 @@ class ImuMotionTracker(context: Context) : SensorEventListener {
     @Volatile
     var onRollDegreesChanged: ((Float) -> Unit)? = null
     @Volatile
-    private var smoothedRollDeg = 0f
-    private var lastRollEmitMs = 0L
+    var onHorizonChanged: ((HorizonState) -> Unit)? = null
+    @Volatile
+    private var smoothedTiltDeg = 0f
+    @Volatile
+    private var horizonIsLevel = false
+    private var lastHorizonNanos = 0L
 
     private var isHorizonListening = false
 
     fun startHorizonListener() {
-        if (isHorizonListening || rotationSensor == null) return
+        val sensor = rotationSensor ?: gravitySensor ?: return
+        if (isHorizonListening) return
         isHorizonListening = true
+        lastHorizonNanos = 0L
         if (!isTracking) {
             runCatching {
-                sensorManager.registerListener(this, rotationSensor, SensorManager.SENSOR_DELAY_UI)
+                sensorManager.registerListener(this, sensor, SensorManager.SENSOR_DELAY_GAME)
             }
         }
     }
@@ -85,6 +102,7 @@ class ImuMotionTracker(context: Context) : SensorEventListener {
     fun stopHorizonListener() {
         if (!isHorizonListening) return
         isHorizonListening = false
+        lastHorizonNanos = 0L
         if (!isTracking) {
             sensorManager.unregisterListener(this)
         }
@@ -116,6 +134,46 @@ class ImuMotionTracker(context: Context) : SensorEventListener {
         Log.d(TAG, "IMU tracking stopped")
     }
 
+    private fun emitHorizonFromGravity(gx: Float, gy: Float, gz: Float, eventNanos: Long) {
+        val mag = hypot(hypot(gx.toDouble(), gy.toDouble()), gz.toDouble()).toFloat()
+        if (mag < 1e-4f) return
+        val nx = gx / mag
+        val ny = gy / mag
+        val nz = gz / mag
+
+        // Flat-lay fade-out when pointed straight down/up (within ~28°)
+        val flatness = abs(nz)
+        val alpha = when {
+            flatness >= 0.94f -> 0f
+            flatness <= 0.80f -> 1f
+            else -> ((0.94f - flatness) / 0.14f).coerceIn(0f, 1f)
+        }
+
+        // Gimbal-lock-free tilt folded to nearest 90° cardinal axis in [-45f, +45f]
+        val rawDeg = Math.toDegrees(atan2(nx.toDouble(), ny.toDouble())).toFloat()
+        var targetTilt = rawDeg % 90f
+        if (targetTilt > 45f) targetTilt -= 90f else if (targetTilt < -45f) targetTilt += 90f
+
+        val dtSec = if (lastHorizonNanos > 0L) {
+            ((eventNanos - lastHorizonNanos) / 1_000_000_000f).coerceIn(0.002f, 0.2f)
+        } else {
+            0.016f
+        }
+        lastHorizonNanos = eventNanos
+
+        // Shortest-path frame-time-independent exponential smoothing
+        val delta = ((targetTilt - smoothedTiltDeg + 540f) % 360f) - 180f
+        val k = (1f - exp(-dtSec / 0.055f)).coerceIn(0.05f, 0.35f)
+        smoothedTiltDeg += delta * k
+
+        // Level-lock hysteresis (enter <= 0.7°, exit >= 1.3°)
+        val absTilt = abs(smoothedTiltDeg)
+        horizonIsLevel = if (horizonIsLevel) absTilt < 1.3f else absTilt <= 0.7f
+
+        onHorizonChanged?.invoke(HorizonState(smoothedTiltDeg, alpha, horizonIsLevel && alpha > 0.3f))
+        onRollDegreesChanged?.invoke(smoothedTiltDeg)
+    }
+
     override fun onSensorChanged(event: SensorEvent) {
         when (event.sensor.type) {
             Sensor.TYPE_GYROSCOPE -> {
@@ -125,19 +183,23 @@ class ImuMotionTracker(context: Context) : SensorEventListener {
                 latestAngularSpeed = hypot(hypot(wx.toDouble(), wy.toDouble()), wz.toDouble()).toFloat()
             }
 
+            Sensor.TYPE_GRAVITY,
+            Sensor.TYPE_ACCELEROMETER -> {
+                if (onHorizonChanged != null || onRollDegreesChanged != null) {
+                    val gx = event.values.getOrElse(0) { 0f }
+                    val gy = event.values.getOrElse(1) { 0f }
+                    val gz = event.values.getOrElse(2) { 0f }
+                    emitHorizonFromGravity(gx, gy, gz, event.timestamp)
+                }
+            }
+
             Sensor.TYPE_GAME_ROTATION_VECTOR,
             Sensor.TYPE_ROTATION_VECTOR -> {
                 val rot9 = FloatArray(9)
                 SensorManager.getRotationMatrixFromVector(rot9, event.values)
-                if (onRollDegreesChanged != null) {
-                    SensorManager.getOrientation(rot9, orientationAngles)
-                    val rawRoll = Math.toDegrees(orientationAngles[2].toDouble()).toFloat()
-                    smoothedRollDeg = smoothedRollDeg * 0.75f + rawRoll * 0.25f
-                    val nowMs = SystemClock.elapsedRealtime()
-                    if (nowMs - lastRollEmitMs >= 33L) {
-                        lastRollEmitMs = nowMs
-                        onRollDegreesChanged?.invoke(smoothedRollDeg)
-                    }
+                if (onHorizonChanged != null || onRollDegreesChanged != null) {
+                    // Unit gravity vector directly from 3x3 rotation matrix R (no getOrientation gimbal lock)
+                    emitHorizonFromGravity(rot9[6], rot9[7], rot9[8], event.timestamp)
                 }
                 if (isTracking) {
                     val sample = ImuSample(

@@ -13,6 +13,7 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -20,18 +21,19 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.core.content.ContextCompat
-import com.arnab.stackcam.ai.FocusAutoMode
-import com.arnab.stackcam.ai.SubjectFocusDetector
 import com.arnab.stackcam.camera.Camera2BracketingManager
+import com.arnab.stackcam.camera.HorizonState
+import com.arnab.stackcam.ui.LocalStackHaptics
 import com.arnab.stackcam.ui.SessionViewerScreen
+import com.arnab.stackcam.ui.SettingsScreen
 import com.arnab.stackcam.ui.StackCamScreen
+import com.arnab.stackcam.ui.rememberStackHaptics
 import com.arnab.stackcam.ui.theme.StackCamTheme
 
 class MainActivity : ComponentActivity() {
 
     private val viewModel: StackCamViewModel by viewModels()
     private lateinit var cameraManager: Camera2BracketingManager
-    private lateinit var subjectDetector: SubjectFocusDetector
 
     private var hasCameraPermission by mutableStateOf(false)
     private var activeSurfaceTexture: SurfaceTexture? = null
@@ -39,6 +41,8 @@ class MainActivity : ComponentActivity() {
     private var peakingTick by mutableIntStateOf(0)
     private var histogramBins by mutableStateOf(FloatArray(32))
     private var rollDegrees by mutableFloatStateOf(0f)
+    @Volatile
+    private var latestHorizonState: HorizonState = HorizonState()
 
     private val cameraPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -54,7 +58,9 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
 
         cameraManager = Camera2BracketingManager(this)
-        subjectDetector = SubjectFocusDetector()
+        cameraManager.setHorizonCallback { hs ->
+            latestHorizonState = hs
+        }
         cameraManager.setFocusPeakingCallback { bmp ->
             runOnUiThread {
                 peakingBitmap = bmp
@@ -87,19 +93,53 @@ class MainActivity : ComponentActivity() {
 
         setContent {
             val uiState by viewModel.uiState.collectAsState()
+            val haptics = rememberStackHaptics(enabled = uiState.hapticsEnabled)
             StackCamTheme(palette = uiState.selectedPalette) {
-                if (uiState.showSessionViewer) {
+                CompositionLocalProvider(LocalStackHaptics provides haptics) {
+                if (uiState.showSettingsScreen) {
+                    SettingsScreen(
+                        uiState = uiState,
+                        storageBreakdown = uiState.storageBreakdown,
+                        onBack = {
+                            viewModel.closeSettings()
+                            if (hasCameraPermission && activeSurfaceTexture != null) {
+                                openCameraAndStartPreview()
+                            }
+                        },
+                        onSelectPalette = viewModel::selectPalette,
+                        onToggleAiMerge = viewModel::setAiMergeEnabled,
+                        onToggleGrid = viewModel::setShowGrid,
+                        onToggleHorizon = viewModel::setShowHorizon,
+                        onToggleHistogram = { show -> viewModel.setShowHistogram(cameraManager, show) },
+                        onPeakingSensitivityChange = viewModel::setPeakingSensitivity,
+                        onHapticsEnabledChange = viewModel::setHapticsEnabled,
+                        onAutoDropSourceRawsChange = viewModel::setAutoDropSourceRaws,
+                        onMaxRawCacheGbChange = viewModel::setMaxRawCacheGb,
+                        onAutoCompactDaysChange = viewModel::setAutoCompactDays,
+                        onCompactAllUnstarred = viewModel::compactAllUnstarred,
+                        onCaptureDarkFrame = {
+                            viewModel.closeSettings()
+                            viewModel.captureMasterDarkFrame(cameraManager)
+                        },
+                        onToggleDarkFrameSubtraction = viewModel::setUseDarkFrameSubtraction
+                    )
+                } else if (uiState.showSessionViewer) {
                     SessionViewerScreen(
                         sessions = uiState.sessions,
                         selectedIndex = uiState.selectedSessionIndex,
                         totalSessionsSizeBytes = uiState.totalSessionsSizeBytes,
+                        peakingSensitivity = uiState.peakingSensitivity,
                         processingState = uiState.processingState,
                         deviceTier = viewModel.deviceTier,
                         onSelectSession = viewModel::selectSession,
                         onBack = viewModel::closeSessionViewer,
                         onDeleteSession = viewModel::deleteSession,
+                        onToggleStar = viewModel::toggleSessionStar,
+                        onCompactKeepMergedRaw = viewModel::compactKeepMergedRaw,
+                        onCompactToJpgOnly = viewModel::compactToJpgOnly,
                         onExportMergedCopy = viewModel::exportMergedCopy,
                         onExportRefocusedCopy = viewModel::exportRefocusedCopy,
+                        onExportSelectedRangeJpg = viewModel::exportSelectedRangeJpg,
                         onExportFocusRackMp4 = viewModel::exportFocusRackMp4,
                         onOpenSystemGallery = ::openImageInGallery,
                         onTransientConsumed = viewModel::clearTransientState
@@ -113,6 +153,7 @@ class MainActivity : ComponentActivity() {
                         peakingTick = peakingTick,
                         histogramBins = histogramBins,
                         rollDegrees = rollDegrees,
+                        horizonStateProvider = { latestHorizonState },
                         onRequestCameraPermission = {
                             cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
                         },
@@ -149,36 +190,20 @@ class MainActivity : ComponentActivity() {
                         onToggleHorizon = viewModel::setShowHorizon,
                         onToggleHistogram = { show -> viewModel.setShowHistogram(cameraManager, show) },
                         onDrawerCollapsedChange = viewModel::setDrawerCollapsed,
-                        onOpenCalibrationDialog = { viewModel.setShowCalibrationDialog(true) },
+                        onOpenCalibrationDialog = {
+                            cameraManager.closeCamera()
+                            viewModel.openSettings()
+                        },
                         onDismissCalibrationDialog = { viewModel.setShowCalibrationDialog(false) },
                         onCaptureDarkFrame = { viewModel.captureMasterDarkFrame(cameraManager) },
                         onToggleDarkFrameSubtraction = viewModel::setUseDarkFrameSubtraction,
                         onNearDiopterChange = { diopter ->
-                            viewModel.switchToManualFromDrag()
                             viewModel.setNearDiopter(diopter)
                             cameraManager.previewFocusDistance(diopter)
                         },
                         onFarDiopterChange = { diopter ->
-                            viewModel.switchToManualFromDrag()
                             viewModel.setFarDiopter(diopter)
                             cameraManager.previewFocusDistance(diopter)
-                        },
-                        onFocusAutoModeChange = { mode ->
-                            subjectDetector.clearLock()
-                            viewModel.setFocusAutoMode(mode)
-                        },
-                        onLockSubject = { subject ->
-                            subjectDetector.lockOnSubject(subject)
-                            viewModel.onSubjectsDetected(viewModel.uiState.value.detectedSubjects, subject)
-                            cameraManager.focusAtPoint(subject.centerPoint.x, subject.centerPoint.y) { d ->
-                                runOnUiThread { viewModel.applyAutoSpanFromMeasuredDiopter(d) }
-                            }
-                        },
-                        onAnalyzePreviewFrame = { bmp ->
-                            val mode = viewModel.uiState.value.focusAutoMode
-                            subjectDetector.processFrameAsync(bmp, mode) { list, primary ->
-                                runOnUiThread { viewModel.onSubjectsDetected(list, primary) }
-                            }
                         },
                         onFocusFrameCountChange = viewModel::setFocusFrameCount,
                         onHdrEnabledChange = viewModel::setHdrEnabled,
@@ -190,25 +215,17 @@ class MainActivity : ComponentActivity() {
                         onDismissLowStorageWarning = viewModel::dismissLowStorageWarning,
                         onOpenSessionViewer = viewModel::openSessionViewer,
                         onTapToFocus = { x, y ->
-                            val mode = viewModel.uiState.value.focusAutoMode
                             if (viewModel.uiState.value.rangePickerStep != RangePickerStep.OFF) {
                                 cameraManager.focusAtPoint(x, y) { lockedDiopter ->
                                     runOnUiThread { viewModel.onRangePointLocked(lockedDiopter) }
                                 }
-                            } else if (mode == FocusAutoMode.ALL_IN_FOCUS) {
-                                cameraManager.focusAtPoint(x, y) { lockedDiopter ->
-                                    runOnUiThread { viewModel.onForegroundAnchorTapped(x, y, lockedDiopter) }
-                                }
                             } else {
-                                cameraManager.focusAtPoint(x, y) { lockedDiopter ->
-                                    if (mode != FocusAutoMode.MANUAL) {
-                                        runOnUiThread { viewModel.applyAutoSpanFromMeasuredDiopter(lockedDiopter) }
-                                    }
-                                }
+                                cameraManager.focusAtPoint(x, y)
                             }
                         },
                         onTransientConsumed = viewModel::clearTransientState
                     )
+                }
                 }
             }
         }
@@ -246,11 +263,6 @@ class MainActivity : ComponentActivity() {
         if (hasCameraPermission && activeSurfaceTexture != null) {
             openCameraAndStartPreview()
         }
-    }
-
-    override fun onDestroy() {
-        subjectDetector.close()
-        super.onDestroy()
     }
 
     override fun onPause() {

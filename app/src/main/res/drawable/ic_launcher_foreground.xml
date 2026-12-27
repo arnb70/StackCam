@@ -1,0 +1,57 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Outer vernier focus-scale ring inside 66dp safe zone (21..87) -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M54,23 A31,31 0 1,1 53.99,23 Z"
+        android:strokeAlpha="0.45"
+        android:strokeColor="#E0FFC2"
+        android:strokeWidth="1.4" />
+    <!-- Cardinal & diagonal radial tick marks -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M54,23 L54,27 M54,81 L54,85 M23,54 L27,54 M81,54 L85,54 M32.1,32.1 L34.9,34.9 M73.1,73.1 L75.9,75.9 M75.9,32.1 L73.1,34.9 M34.9,73.1 L32.1,75.9"
+        android:strokeAlpha="0.55"
+        android:strokeColor="#E0FFC2"
+        android:strokeLineCap="round"
+        android:strokeWidth="1.4" />
+    <!-- Middle layered aperture / focal-plane ring -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M54,30 A24,24 0 1,1 53.99,30 Z"
+        android:strokeAlpha="0.82"
+        android:strokeColor="#E0FFC2"
+        android:strokeWidth="1.8" />
+    <!-- Geometric iris blade lines -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M54,30 L64,43 M75,42 L61,51 M75,66 L58,59 M54,78 L44,65 M33,66 L47,57 M33,42 L50,49"
+        android:strokeAlpha="0.45"
+        android:strokeColor="#E0FFC2"
+        android:strokeLineCap="round"
+        android:strokeWidth="1.2" />
+    <!-- Inner knurled ring -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M54,37 A17,17 0 1,1 53.99,37 Z"
+        android:strokeColor="#F4FFE8"
+        android:strokeWidth="2.0" />
+    <!-- Deep forest center lens -->
+    <path
+        android:fillColor="#FF063728"
+        android:pathData="M54,39 A15,15 0 1,1 53.99,39 Z" />
+    <!-- Precision focus reticle crosshair -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M45,54 L50,54 M58,54 L63,54 M54,45 L54,50 M54,58 L54,63"
+        android:strokeColor="#E0FFC2"
+        android:strokeLineCap="round"
+        android:strokeWidth="1.6" />
+    <!-- Center dot -->
+    <path
+        android:fillColor="#E0FFC2"
+        android:pathData="M54,52 A2,2 0 1,1 53.99,52 Z" />
+</vector>

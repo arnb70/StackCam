@@ -9,6 +9,7 @@ add_library(
     stacking_engine
     SHARED
     stacking_engine.cpp
+    linear_dng_writer.cpp
 )
 
 if(DEFINED OPENCV_PREFAB_INCLUDE AND DEFINED OPENCV_PREFAB_LIB)

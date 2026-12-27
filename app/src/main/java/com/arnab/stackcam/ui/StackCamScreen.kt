@@ -96,10 +96,9 @@ import com.arnab.stackcam.ExposureControl
 import com.arnab.stackcam.ProcessingState
 import com.arnab.stackcam.RangePickerStep
 import com.arnab.stackcam.StackUiState
-import com.arnab.stackcam.ai.DetectedSubject
-import com.arnab.stackcam.ai.FocusAutoMode
 import com.arnab.stackcam.camera.CameraModule
 import com.arnab.stackcam.camera.FlashMode
+import com.arnab.stackcam.camera.HorizonState
 import com.arnab.stackcam.ui.theme.LocalStackColors
 import com.arnab.stackcam.ui.theme.StackCamPalette
 import com.arnab.stackcam.ui.theme.TactileCircleButton
@@ -160,6 +159,7 @@ fun StackCamScreen(
     peakingTick: Int,
     histogramBins: FloatArray,
     rollDegrees: Float,
+    horizonStateProvider: () -> HorizonState = { HorizonState(rollDegrees, 1f, abs(rollDegrees) <= 0.7f) },
     onRequestCameraPermission: () -> Unit,
     onSurfaceAvailable: (SurfaceTexture) -> Unit,
     onSurfaceDestroyed: () -> Unit,
@@ -184,9 +184,6 @@ fun StackCamScreen(
     onToggleDarkFrameSubtraction: (Boolean) -> Unit,
     onNearDiopterChange: (Float) -> Unit,
     onFarDiopterChange: (Float) -> Unit,
-    onFocusAutoModeChange: (FocusAutoMode) -> Unit,
-    onLockSubject: (DetectedSubject) -> Unit,
-    onAnalyzePreviewFrame: (Bitmap) -> Unit,
     onFocusFrameCountChange: (Int) -> Unit,
     onHdrEnabledChange: (Boolean) -> Unit,
     onEvStepChange: (Float) -> Unit,
@@ -198,8 +195,9 @@ fun StackCamScreen(
     onTransientConsumed: () -> Unit
 ) {
     val c = LocalStackColors.current
-    val haptic = LocalHapticFeedback.current
+    val haptics = LocalStackHaptics.current
     val snackbarHostState = remember { SnackbarHostState() }
+    var lastHorizonLevel by remember { mutableStateOf(false) }
 
     var showQuickThemeSheet by remember { mutableStateOf(false) }
     var isDraggingFocusSlider by remember { mutableStateOf(false) }
@@ -239,27 +237,6 @@ fun StackCamScreen(
         if (shutterBlink) {
             delay(80)
             shutterBlink = false
-        }
-    }
-
-    LaunchedEffect(uiState.focusAutoMode, textureViewRef, uiState.isBusy, hasCameraPermission) {
-        val mode = uiState.focusAutoMode
-        if (!hasCameraPermission || uiState.isBusy ||
-            (mode != FocusAutoMode.HUMAN && mode != FocusAutoMode.PET && mode != FocusAutoMode.SUBJECT)
-        ) {
-            return@LaunchedEffect
-        }
-        while (true) {
-            val tv = textureViewRef
-            if (tv != null && tv.isAvailable && tv.width > 32 && tv.height > 32) {
-                val targetW = 480
-                val targetH = ((targetW.toLong() * tv.height) / tv.width).toInt().coerceAtLeast(240)
-                val frame = runCatching { tv.getBitmap(targetW, targetH) }.getOrNull()
-                if (frame != null) {
-                    onAnalyzePreviewFrame(frame)
-                }
-            }
-            delay(110L)
         }
     }
 
@@ -480,35 +457,19 @@ fun StackCamScreen(
                         )
                     }
 
-                    // Viewfinder HUD Canvas (12% grid, peaking, horizon, center tick, L-reticle, subject brackets)
+                    // Viewfinder HUD Canvas (12% grid, peaking, gimbal-free 120 FPS horizon, L-reticle)
                     Canvas(
                         modifier = Modifier
                             .fillMaxSize()
-                            .pointerInput(uiState.focusAutoMode, uiState.detectedSubjects) {
+                            .pointerInput(Unit) {
                                 detectTapGestures { offset ->
                                     if (size.width > 0 && size.height > 0) {
                                         val nx = (offset.x / size.width).coerceIn(0f, 1f)
                                         val ny = (offset.y / size.height).coerceIn(0f, 1f)
-                                        val hitSubject = if (
-                                            uiState.focusAutoMode == FocusAutoMode.HUMAN ||
-                                            uiState.focusAutoMode == FocusAutoMode.PET ||
-                                            uiState.focusAutoMode == FocusAutoMode.SUBJECT
-                                        ) {
-                                            uiState.detectedSubjects.firstOrNull {
-                                                it.normalizedBox.contains(nx, ny)
-                                            }
-                                        } else {
-                                            null
-                                        }
-                                        if (hitSubject != null) {
-                                            onLockSubject(hitSubject)
-                                            focusTapOffset = Offset(hitSubject.centerPoint.x * size.width, hitSubject.centerPoint.y * size.height)
-                                            lastTapNorm = Offset(hitSubject.centerPoint.x, hitSubject.centerPoint.y)
-                                        } else {
-                                            focusTapOffset = offset
-                                            lastTapNorm = Offset(nx, ny)
-                                            onTapToFocus(lastTapNorm.x, lastTapNorm.y)
-                                        }
+                                        focusTapOffset = offset
+                                        lastTapNorm = Offset(nx, ny)
+                                        haptics.focusLock()
+                                        onTapToFocus(lastTapNorm.x, lastTapNorm.y)
                                     }
                                 }
                             }
@@ -552,35 +513,34 @@ fun StackCamScreen(
                             )
                         }
 
-                        // IMU Horizon level line + center tick
+                        // Smooth 120 FPS gimbal-lock-free horizon level line + flat-lay fade-out
                         if (uiState.showHorizon) {
-                            val isLevel = abs(rollDegrees) <= 1.0f
-                            val lineColor = if (isLevel) c.accent else Color.White.copy(alpha = 0.50f)
-                            val halfSpan = 56.dp.toPx()
-                            val center = Offset(size.width / 2f, size.height / 2f)
-                            // Fixed center tick
-                            drawLine(
-                                color = Color.White.copy(alpha = 0.45f),
-                                start = Offset(center.x, center.y - 6.dp.toPx()),
-                                end = Offset(center.x, center.y + 6.dp.toPx()),
-                                strokeWidth = 1.2.dp.toPx(),
-                                cap = StrokeCap.Round
-                            )
-                            rotate(degrees = -rollDegrees, pivot = center) {
-                                drawLine(
-                                    lineColor,
-                                    Offset(center.x - halfSpan, center.y),
-                                    Offset(center.x - 14.dp.toPx(), center.y),
-                                    strokeWidth = if (isLevel) 2.5.dp.toPx() else 1.4.dp.toPx(),
-                                    cap = StrokeCap.Round
-                                )
-                                drawLine(
-                                    lineColor,
-                                    Offset(center.x + 14.dp.toPx(), center.y),
-                                    Offset(center.x + halfSpan, center.y),
-                                    strokeWidth = if (isLevel) 2.5.dp.toPx() else 1.4.dp.toPx(),
-                                    cap = StrokeCap.Round
-                                )
+                            val hs = horizonStateProvider()
+                            if (hs.isLevel && !lastHorizonLevel) {
+                                haptics.horizonLevelSnap()
+                            }
+                            lastHorizonLevel = hs.isLevel
+                            if (hs.alpha > 0.02f) {
+                                val a = hs.alpha
+                                val isLevel = hs.isLevel
+                                val lineColor = if (isLevel) c.accent.copy(alpha = a) else Color.White.copy(alpha = 0.65f * a)
+                                val shadowColor = Color.Black.copy(alpha = 0.45f * a)
+                                val halfSpan = 56.dp.toPx()
+                                val outerSpan = 74.dp.toPx()
+                                val center = Offset(size.width / 2f, size.height / 2f)
+                                // Fixed outer reference ticks
+                                drawLine(shadowColor, Offset(center.x - outerSpan, center.y), Offset(center.x - halfSpan - 6.dp.toPx(), center.y), strokeWidth = 2.4.dp.toPx(), cap = StrokeCap.Round)
+                                drawLine(shadowColor, Offset(center.x + halfSpan + 6.dp.toPx(), center.y), Offset(center.x + outerSpan, center.y), strokeWidth = 2.4.dp.toPx(), cap = StrokeCap.Round)
+                                drawLine(Color.White.copy(alpha = 0.55f * a), Offset(center.x - outerSpan, center.y), Offset(center.x - halfSpan - 6.dp.toPx(), center.y), strokeWidth = 1.2.dp.toPx(), cap = StrokeCap.Round)
+                                drawLine(Color.White.copy(alpha = 0.55f * a), Offset(center.x + halfSpan + 6.dp.toPx(), center.y), Offset(center.x + outerSpan, center.y), strokeWidth = 1.2.dp.toPx(), cap = StrokeCap.Round)
+                                // Rotating center bar
+                                rotate(degrees = -hs.tiltDeg, pivot = center) {
+                                    val barW = if (isLevel) 2.5.dp.toPx() else 1.5.dp.toPx()
+                                    drawLine(shadowColor, Offset(center.x - halfSpan, center.y), Offset(center.x - 14.dp.toPx(), center.y), strokeWidth = barW + 1.4.dp.toPx(), cap = StrokeCap.Round)
+                                    drawLine(shadowColor, Offset(center.x + 14.dp.toPx(), center.y), Offset(center.x + halfSpan, center.y), strokeWidth = barW + 1.4.dp.toPx(), cap = StrokeCap.Round)
+                                    drawLine(lineColor, Offset(center.x - halfSpan, center.y), Offset(center.x - 14.dp.toPx(), center.y), strokeWidth = barW, cap = StrokeCap.Round)
+                                    drawLine(lineColor, Offset(center.x + 14.dp.toPx(), center.y), Offset(center.x + halfSpan, center.y), strokeWidth = barW, cap = StrokeCap.Round)
+                                }
                             }
                         }
 
@@ -598,62 +558,6 @@ fun StackCamScreen(
                             drawLine(col, Offset(pt.x - r, pt.y + r), Offset(pt.x - r, pt.y + r - len), stroke, StrokeCap.Round)
                             drawLine(col, Offset(pt.x + r, pt.y + r), Offset(pt.x + r - len, pt.y + r), stroke, StrokeCap.Round)
                             drawLine(col, Offset(pt.x + r, pt.y + r), Offset(pt.x + r, pt.y + r - len), stroke, StrokeCap.Round)
-                        }
-
-                        // Offline AI Subject corner brackets (HUMAN, PET, SUBJECT)
-                        if (uiState.focusAutoMode == FocusAutoMode.HUMAN ||
-                            uiState.focusAutoMode == FocusAutoMode.PET ||
-                            uiState.focusAutoMode == FocusAutoMode.SUBJECT
-                        ) {
-                            uiState.detectedSubjects.forEach { subj ->
-                                val isPrimary = subj == uiState.activeSubject
-                                val l = subj.normalizedBox.left * size.width
-                                val t = subj.normalizedBox.top * size.height
-                                val r = subj.normalizedBox.right * size.width
-                                val b = subj.normalizedBox.bottom * size.height
-                                val seg = min(r - l, b - t).times(0.18f).coerceIn(10.dp.toPx(), 26.dp.toPx())
-                                val col = if (isPrimary) c.accent else Color.White.copy(alpha = 0.55f)
-                                val sw = if (isPrimary) 2.4.dp.toPx() else 1.4.dp.toPx()
-                                drawLine(col, Offset(l, t), Offset(l + seg, t), sw, StrokeCap.Round)
-                                drawLine(col, Offset(l, t), Offset(l, t + seg), sw, StrokeCap.Round)
-                                drawLine(col, Offset(r, t), Offset(r - seg, t), sw, StrokeCap.Round)
-                                drawLine(col, Offset(r, t), Offset(r, t + seg), sw, StrokeCap.Round)
-                                drawLine(col, Offset(l, b), Offset(l + seg, b), sw, StrokeCap.Round)
-                                drawLine(col, Offset(l, b), Offset(l, b - seg), sw, StrokeCap.Round)
-                                drawLine(col, Offset(r, b), Offset(r - seg, b), sw, StrokeCap.Round)
-                                drawLine(col, Offset(r, b), Offset(r, b - seg), sw, StrokeCap.Round)
-                                if (isPrimary) {
-                                    val ax = subj.centerPoint.x * size.width
-                                    val ay = subj.centerPoint.y * size.height
-                                    drawCircle(col, radius = 3.dp.toPx(), center = Offset(ax, ay))
-                                }
-                            }
-                        }
-                    }
-
-                    // Active Subject solid dark HUD badge
-                    uiState.activeSubject?.takeIf {
-                        uiState.focusAutoMode == FocusAutoMode.HUMAN ||
-                            uiState.focusAutoMode == FocusAutoMode.PET ||
-                            uiState.focusAutoMode == FocusAutoMode.SUBJECT
-                    }?.let { subj ->
-                        Box(
-                            modifier = Modifier
-                                .align(Alignment.TopStart)
-                                .padding(start = 12.dp, top = 40.dp)
-                                .clip(RoundedCornerShape(50))
-                                .background(c.hudBackdrop)
-                                .border(1.dp, c.accent.copy(alpha = 0.6f), RoundedCornerShape(50))
-                                .padding(horizontal = 8.dp, vertical = 3.dp)
-                        ) {
-                            val dVal = uiState.lastMeasuredDiopter
-                            Text(
-                                text = "${subj.label.uppercase(Locale.US)} • " +
-                                    if (dVal >= 0.1f) String.format(Locale.US, "%.1f D", dVal) else "AF",
-                                style = tabular(MaterialTheme.typography.labelSmall),
-                                fontWeight = FontWeight.SemiBold,
-                                color = c.hudText
-                            )
                         }
                     }
 
@@ -832,7 +736,7 @@ fun StackCamScreen(
                                 modules = uiState.availableModules,
                                 selectedKey = uiState.selectedModuleId,
                                 onSelect = {
-                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    haptics.buttonClick()
                                     onSelectCameraModule(it)
                                 }
                             )
@@ -876,7 +780,6 @@ fun StackCamScreen(
                 uiState = uiState,
                 onCollapsedChange = onDrawerCollapsedChange,
                 onToggleRangePicker = onToggleRangePicker,
-                onFocusAutoModeChange = onFocusAutoModeChange,
                 onNearDiopterChange = onNearDiopterChange,
                 onFarDiopterChange = onFarDiopterChange,
                 onFocusDragStateChange = { isDraggingFocusSlider = it },
@@ -1045,7 +948,6 @@ private fun CollapsibleProDrawer(
     uiState: StackUiState,
     onCollapsedChange: (Boolean) -> Unit,
     onToggleRangePicker: () -> Unit,
-    onFocusAutoModeChange: (FocusAutoMode) -> Unit,
     onNearDiopterChange: (Float) -> Unit,
     onFarDiopterChange: (Float) -> Unit,
     onFocusDragStateChange: (Boolean) -> Unit,
@@ -1115,26 +1017,7 @@ private fun CollapsibleProDrawer(
             return@Column
         }
 
-        // 5-Segment Focus Auto Mode bar: Manual | All | Human | Pet | Subject
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(4.dp)
-        ) {
-            FocusAutoMode.entries.forEach { mode ->
-                TactilePillButton(
-                    text = mode.label,
-                    isActive = uiState.focusAutoMode == mode,
-                    enabled = enabled && !uiState.isFixedFocusLens,
-                    height = 28.dp,
-                    fontSize = 11.sp,
-                    contentPadding = PaddingValues(horizontal = 4.dp),
-                    modifier = Modifier.weight(1f),
-                    onClick = { onFocusAutoModeChange(mode) }
-                )
-            }
-        }
-
-        // Row 1: Focus Range + Pick Range (Manual) or Live Auto Status Pill
+        // Row 1: Focus Range + Pick Range tactile pill
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
@@ -1146,33 +1029,15 @@ private fun CollapsibleProDrawer(
                 fontWeight = FontWeight.SemiBold,
                 color = if (uiState.isFixedFocusLens) c.accent else c.textPrimary
             )
-            if (uiState.focusAutoMode == FocusAutoMode.MANUAL) {
-                val pickActive = uiState.rangePickerStep != RangePickerStep.OFF
-                TactilePillButton(
-                    text = if (pickActive) "Cancel Pick" else "Pick Range",
-                    isActive = !pickActive,
-                    enabled = enabled && !uiState.isFixedFocusLens,
-                    height = 28.dp,
-                    fontSize = 11.sp,
-                    onClick = onToggleRangePicker
-                )
-            } else {
-                Box(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(50))
-                        .background(c.surfaceInner)
-                        .border(1.dp, c.surfaceBorder, RoundedCornerShape(50))
-                        .padding(horizontal = 10.dp, vertical = 4.dp)
-                ) {
-                    Text(
-                        text = uiState.autoFocusStatusLabel.ifBlank { uiState.focusAutoMode.label },
-                        style = tabular(MaterialTheme.typography.labelSmall),
-                        color = c.accent,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-            }
+            val pickActive = uiState.rangePickerStep != RangePickerStep.OFF
+            TactilePillButton(
+                text = if (pickActive) "Cancel Pick" else "Pick Range",
+                isActive = !pickActive,
+                enabled = enabled && !uiState.isFixedFocusLens,
+                height = 28.dp,
+                fontSize = 11.sp,
+                onClick = onToggleRangePicker
+            )
         }
 
         // Row 2: Knurled Focus Range Slider

@@ -9,8 +9,6 @@ import android.util.Log
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.arnab.stackcam.ai.AiMergeEngine
-import com.arnab.stackcam.ai.DetectedSubject
-import com.arnab.stackcam.ai.FocusAutoMode
 import com.arnab.stackcam.camera.CalibrationManager
 import com.arnab.stackcam.camera.Camera2BracketingManager
 import com.arnab.stackcam.camera.CameraCalibrationInfo
@@ -19,9 +17,13 @@ import com.arnab.stackcam.camera.FlashMode
 import com.arnab.stackcam.camera.SensorProfile
 import com.arnab.stackcam.storage.FocusRackVideoExporter
 import com.arnab.stackcam.storage.GallerySaver
+import com.arnab.stackcam.storage.RawStorageManager
 import com.arnab.stackcam.storage.SessionMetadata
 import com.arnab.stackcam.storage.SessionRecord
 import com.arnab.stackcam.storage.SessionStore
+import com.arnab.stackcam.storage.StackPrefs
+import com.arnab.stackcam.storage.StackSettings
+import com.arnab.stackcam.storage.StorageBreakdown
 import com.arnab.stackcam.ui.theme.StackCamPalette
 import com.arnab.stackcam.util.CrashLogger
 import com.arnab.stackcam.util.DeviceTier
@@ -90,6 +92,13 @@ data class StackUiState(
     val showGrid: Boolean = true,
     val showHorizon: Boolean = true,
     val showHistogram: Boolean = true,
+    val hapticsEnabled: Boolean = true,
+    val peakingSensitivity: Int = 1,
+    val autoDropSourceRaws: Boolean = true,
+    val maxRawCacheGb: Int = 5,
+    val autoCompactDays: Int = 14,
+    val showSettingsScreen: Boolean = false,
+    val storageBreakdown: StorageBreakdown = StorageBreakdown(0L, 0L, 0L, 0L),
     val isDrawerCollapsed: Boolean = false,
     val lensFocalLengthMm: Float = 6.9f,
     val lensAperture: Float = 1.8f,
@@ -100,12 +109,6 @@ data class StackUiState(
     val nearDiopter: Float = 0f,
     val farDiopter: Float = 0f,
     val focusFrameCount: Int = 7,
-    val focusAutoMode: FocusAutoMode = FocusAutoMode.MANUAL,
-    val detectedSubjects: List<DetectedSubject> = emptyList(),
-    val activeSubject: DetectedSubject? = null,
-    val autoFocusStatusLabel: String = "",
-    val lastForegroundAnchor: android.graphics.PointF = android.graphics.PointF(0.5f, 0.72f),
-    val lastMeasuredDiopter: Float = 0f,
     val isHdrEnabled: Boolean = false,
     val evStep: Float = 2.0f,
     val exposureMode: Int = NativeStacker.EXPOSURE_MODE_MERTENS,
@@ -168,22 +171,153 @@ class StackCamViewModel(application: Application) : AndroidViewModel(application
     val deviceTier: DeviceTier = DeviceTier.detect(application)
 
     private val _uiState = MutableStateFlow(
-        StackUiState(
-            deviceTierLabel = deviceTier.summaryLabel,
-            selectedPalette = StackCamPalette.load(application)
-        )
+        StackPrefs.load(application).let { s ->
+            StackUiState(
+                deviceTierLabel = deviceTier.summaryLabel,
+                selectedPalette = StackCamPalette.load(application),
+                hapticsEnabled = s.hapticsEnabled,
+                autoDropSourceRaws = s.autoDropSourceRaws,
+                maxRawCacheGb = s.maxRawCacheGb,
+                autoCompactDays = s.autoCompactDays,
+                peakingSensitivity = s.peakingSensitivity,
+                showGrid = s.showGrid,
+                showHorizon = s.showHorizon,
+                showHistogram = s.showHistogram,
+                isAiMergeEnabled = s.aiMergeEnabled
+            )
+        }
     )
     val uiState: StateFlow<StackUiState> = _uiState.asStateFlow()
     private val userOverrodeFrameCountByLens = mutableMapOf<String, Boolean>()
 
     init {
+        viewModelScope.launch(Dispatchers.IO) {
+            RawStorageManager.enforcePolicy(getApplication(), openSessionName = null)
+            refreshSessions()
+        }
+    }
+
+    private fun persistSettings() {
+        val st = _uiState.value
+        StackPrefs.save(
+            getApplication(),
+            StackSettings(
+                hapticsEnabled = st.hapticsEnabled,
+                autoDropSourceRaws = st.autoDropSourceRaws,
+                maxRawCacheGb = st.maxRawCacheGb,
+                autoCompactDays = st.autoCompactDays,
+                peakingSensitivity = st.peakingSensitivity,
+                showGrid = st.showGrid,
+                showHorizon = st.showHorizon,
+                showHistogram = st.showHistogram,
+                aiMergeEnabled = st.isAiMergeEnabled
+            )
+        )
+    }
+
+    fun openSettings() {
         refreshSessions()
+        _uiState.update { it.copy(showSettingsScreen = true) }
+    }
+
+    fun closeSettings() {
+        _uiState.update { it.copy(showSettingsScreen = false) }
+    }
+
+    fun setHapticsEnabled(enabled: Boolean) {
+        _uiState.update { it.copy(hapticsEnabled = enabled) }
+        persistSettings()
+    }
+
+    fun setPeakingSensitivity(level: Int) {
+        _uiState.update { it.copy(peakingSensitivity = level.coerceIn(0, 2)) }
+        persistSettings()
+    }
+
+    fun setAutoDropSourceRaws(enabled: Boolean) {
+        _uiState.update { it.copy(autoDropSourceRaws = enabled) }
+        persistSettings()
+    }
+
+    fun setMaxRawCacheGb(gb: Int) {
+        _uiState.update { it.copy(maxRawCacheGb = gb) }
+        persistSettings()
+    }
+
+    fun setAutoCompactDays(days: Int) {
+        _uiState.update { it.copy(autoCompactDays = days) }
+        persistSettings()
+    }
+
+    fun setAiMergeEnabled(enabled: Boolean) {
+        _uiState.update {
+            it.copy(
+                isAiMergeEnabled = enabled,
+                aiStatusLabel = if (enabled) "LiteRT GPU + Sensor fusion" else "Off"
+            )
+        }
+        persistSettings()
+    }
+
+    fun toggleSessionStar(record: SessionRecord) {
+        viewModelScope.launch(Dispatchers.IO) {
+            SessionStore.setStarred(record, !record.metadata.isStarred)
+            refreshSessions()
+        }
+    }
+
+    fun compactKeepMergedRaw(record: SessionRecord) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val freed = RawStorageManager.compactKeepMergedRaw(getApplication(), record)
+            refreshSessions()
+            _uiState.update {
+                it.copy(
+                    processingState = if (freed > 0L) {
+                        ProcessingState.Info("Kept merged 16-bit RAW — freed ${SessionStore.formatSizeMb(freed)}")
+                    } else {
+                        ProcessingState.Info("Merged RAW already compacted")
+                    }
+                )
+            }
+        }
+    }
+
+    fun compactToJpgOnly(record: SessionRecord) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val freed = RawStorageManager.compactToJpgOnly(getApplication(), record)
+            refreshSessions()
+            _uiState.update {
+                it.copy(
+                    processingState = ProcessingState.Info(
+                        "Compacted to JPG/Refocus — freed ${SessionStore.formatSizeMb(freed)}"
+                    )
+                )
+            }
+        }
+    }
+
+    fun compactAllUnstarred() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val openName = if (_uiState.value.showSessionViewer) {
+                _uiState.value.sessions.getOrNull(_uiState.value.selectedSessionIndex)?.sessionDir?.name
+            } else null
+            val freed = RawStorageManager.compactAllUnstarred(getApplication(), openName)
+            refreshSessions()
+            _uiState.update {
+                it.copy(
+                    processingState = ProcessingState.Info(
+                        "Compacted unstarred sessions — freed ${SessionStore.formatSizeMb(freed)}"
+                    )
+                )
+            }
+        }
     }
 
     fun refreshSessions() {
         viewModelScope.launch(Dispatchers.IO) {
             val loaded = SessionStore.listSessions(getApplication())
             val totalBytes = SessionStore.getTotalSessionsSizeBytes(getApplication())
+            val breakdown = RawStorageManager.computeBreakdown(getApplication())
             val latestThumb = loaded.firstOrNull()?.let { record ->
                 SessionStore.decodeMergedBitmap(
                     record.mergedFile,
@@ -196,6 +330,7 @@ class StackCamViewModel(application: Application) : AndroidViewModel(application
                 state.copy(
                     sessions = loaded,
                     totalSessionsSizeBytes = totalBytes,
+                    storageBreakdown = breakdown,
                     selectedSessionIndex = state.selectedSessionIndex.coerceIn(
                         0,
                         (loaded.size - 1).coerceAtLeast(0)
@@ -280,6 +415,46 @@ class StackCamViewModel(application: Application) : AndroidViewModel(application
                         ProcessingState.Info("Saved copy to Pictures/StackCam")
                     } else {
                         ProcessingState.Error("Failed exporting copy")
+                    }
+                )
+            }
+        }
+    }
+
+    fun exportSelectedRangeJpg(record: SessionRecord, startIdx: Int, endIdx: Int) {
+        viewModelScope.launch {
+            val lo = startIdx.coerceIn(0, (record.metadata.frameCount - 1).coerceAtLeast(0))
+            val hi = endIdx.coerceIn(lo, (record.metadata.frameCount - 1).coerceAtLeast(0))
+            if (lo == hi) {
+                exportRefocusedCopy(record, lo.toFloat())
+                return@launch
+            }
+            _uiState.update { it.copy(processingState = ProcessingState.Merging("Stacking ${hi - lo + 1} selected planes...")) }
+            val uri = withContext(Dispatchers.Default) {
+                val paths = (lo..hi).map { record.planeFile(it) }.filter { it.exists() }.map { it.absolutePath }.toTypedArray()
+                if (paths.isEmpty()) return@withContext null
+                val outFile = File(getApplication<Application>().cacheDir, "selective_focus_export.jpg")
+                val ok = NativeStacker.alignAndFocusStack(
+                    imagePaths = paths,
+                    outputPath = outFile.absolutePath,
+                    workerThreads = deviceTier.workerThreads
+                )
+                if (!ok || !outFile.exists()) return@withContext null
+                val saved = GallerySaver.saveStackedJpeg(
+                    context = getApplication(),
+                    sourceFile = outFile,
+                    prefix = "STACK_SELECT",
+                    rotationDegrees = record.metadata.rotationDegrees
+                )
+                runCatching { outFile.delete() }
+                saved
+            }
+            _uiState.update {
+                it.copy(
+                    processingState = if (uri != null) {
+                        ProcessingState.Info("Saved selective stack (${hi - lo + 1}f) to Pictures/StackCam")
+                    } else {
+                        ProcessingState.Error("Failed exporting selective stack")
                     }
                 )
             }
@@ -560,15 +735,18 @@ class StackCamViewModel(application: Application) : AndroidViewModel(application
 
     fun setShowGrid(show: Boolean) {
         _uiState.update { it.copy(showGrid = show) }
+        persistSettings()
     }
 
     fun setShowHorizon(show: Boolean) {
         _uiState.update { it.copy(showHorizon = show) }
+        persistSettings()
     }
 
     fun setShowHistogram(cameraManager: Camera2BracketingManager, show: Boolean) {
         _uiState.update { it.copy(showHistogram = show) }
         cameraManager.setHistogramEnabled(show)
+        persistSettings()
     }
 
     fun setDrawerCollapsed(collapsed: Boolean) {
@@ -579,153 +757,6 @@ class StackCamViewModel(application: Application) : AndroidViewModel(application
         if (_uiState.value.isBusy) return
         _uiState.value.selectedModuleId?.let { userOverrodeFrameCountByLens[it] = true }
         _uiState.update { it.copy(focusFrameCount = count.coerceIn(3, 15)) }
-    }
-
-    fun setFocusAutoMode(mode: FocusAutoMode) {
-        if (_uiState.value.isBusy) return
-        _uiState.update { state ->
-            val clearSubjects = mode == FocusAutoMode.MANUAL || mode == FocusAutoMode.ALL_IN_FOCUS
-            val nextStatus = when (mode) {
-                FocusAutoMode.MANUAL -> ""
-                FocusAutoMode.ALL_IN_FOCUS -> formatAutoStatus(mode, state.nearDiopter, state.focusFrameCount, false)
-                FocusAutoMode.HUMAN -> "Searching human…"
-                FocusAutoMode.PET -> "Searching pet…"
-                FocusAutoMode.SUBJECT -> "Searching subject…"
-            }
-            val nextFrames = when (mode) {
-                FocusAutoMode.HUMAN, FocusAutoMode.PET -> 4
-                FocusAutoMode.SUBJECT -> state.focusFrameCount.coerceIn(5, 9)
-                FocusAutoMode.ALL_IN_FOCUS -> state.focusFrameCount.coerceIn(5, 12)
-                FocusAutoMode.MANUAL -> state.focusFrameCount
-            }
-            state.copy(
-                focusAutoMode = mode,
-                focusFrameCount = nextFrames,
-                detectedSubjects = if (clearSubjects) emptyList() else state.detectedSubjects,
-                activeSubject = if (clearSubjects) null else state.activeSubject,
-                autoFocusStatusLabel = nextStatus
-            )
-        }
-    }
-
-    fun switchToManualFromDrag() {
-        val state = _uiState.value
-        if (state.focusAutoMode != FocusAutoMode.MANUAL) {
-            _uiState.update {
-                it.copy(
-                    focusAutoMode = FocusAutoMode.MANUAL,
-                    detectedSubjects = emptyList(),
-                    activeSubject = null,
-                    autoFocusStatusLabel = ""
-                )
-            }
-        }
-    }
-
-    fun onForegroundAnchorTapped(normX: Float, normY: Float, measuredDiopter: Float) {
-        _uiState.update { state ->
-            val anchor = android.graphics.PointF(normX.coerceIn(0f, 1f), normY.coerceIn(0f, 1f))
-            if (state.focusAutoMode != FocusAutoMode.ALL_IN_FOCUS) {
-                return@update state.copy(lastForegroundAnchor = anchor, lastMeasuredDiopter = measuredDiopter)
-            }
-            val nearD = (measuredDiopter * 1.12f).coerceIn(0.4f, max(0.4f, state.minFocusDistance))
-            val farD = 0f
-            val frames = computeAutoFrameCount(nearD, farD, state).coerceIn(5, 12)
-            state.copy(
-                lastForegroundAnchor = anchor,
-                lastMeasuredDiopter = measuredDiopter,
-                nearDiopter = nearD,
-                farDiopter = farD,
-                focusFrameCount = frames,
-                autoFocusStatusLabel = formatAutoStatus(FocusAutoMode.ALL_IN_FOCUS, nearD, frames, true)
-            )
-        }
-    }
-
-    fun onSubjectsDetected(subjects: List<DetectedSubject>, primary: DetectedSubject?) {
-        _uiState.update { state ->
-            if (state.focusAutoMode != FocusAutoMode.HUMAN &&
-                state.focusAutoMode != FocusAutoMode.PET &&
-                state.focusAutoMode != FocusAutoMode.SUBJECT
-            ) {
-                return@update state
-            }
-            val locked = primary != null
-            val status = when {
-                !locked -> "Searching ${state.focusAutoMode.label.lowercase(Locale.US)}…"
-                state.focusAutoMode == FocusAutoMode.HUMAN -> "Human Locked • ${state.focusFrameCount}f"
-                state.focusAutoMode == FocusAutoMode.PET -> "Pet Locked • ${state.focusFrameCount}f"
-                else -> "Subject • ${state.focusFrameCount}f"
-            }
-            state.copy(
-                detectedSubjects = subjects,
-                activeSubject = primary,
-                autoFocusStatusLabel = status
-            )
-        }
-    }
-
-    fun applyAutoSpanFromMeasuredDiopter(centerDiopter: Float) {
-        _uiState.update { state ->
-            val mode = state.focusAutoMode
-            if (mode == FocusAutoMode.MANUAL || state.minFocusDistance <= 0f) return@update state
-            val z = 1f / centerDiopter.coerceAtLeast(0.05f)
-            val (nearD, farD, frames) = when (mode) {
-                FocusAutoMode.ALL_IN_FOCUS -> {
-                    val n = (centerDiopter * 1.12f).coerceIn(0.4f, state.minFocusDistance)
-                    val f = 0f
-                    Triple(n, f, computeAutoFrameCount(n, f, state).coerceIn(5, 12))
-                }
-                FocusAutoMode.HUMAN -> {
-                    val depthNear = (z * 0.16f).coerceIn(0.18f, 0.45f)
-                    val depthFar = (z * 0.22f).coerceIn(0.25f, 0.65f)
-                    val n = (1f / (z - depthNear).coerceAtLeast(0.15f)).coerceIn(0f, state.minFocusDistance)
-                    val f = (1f / (z + depthFar)).coerceIn(0f, n)
-                    Triple(n, f, 4)
-                }
-                FocusAutoMode.PET -> {
-                    val depthNear = (z * 0.22f).coerceIn(0.15f, 0.40f)
-                    val depthFar = (z * 0.25f).coerceIn(0.20f, 0.55f)
-                    val n = (1f / (z - depthNear).coerceAtLeast(0.12f)).coerceIn(0f, state.minFocusDistance)
-                    val f = (1f / (z + depthFar)).coerceIn(0f, n)
-                    Triple(n, f, 4)
-                }
-                FocusAutoMode.SUBJECT -> {
-                    val depthNear = (z * 0.18f).coerceIn(0.06f, 0.35f)
-                    val depthFar = (z * 0.22f).coerceIn(0.08f, 0.45f)
-                    val n = (1f / (z - depthNear).coerceAtLeast(0.08f)).coerceIn(0f, state.minFocusDistance)
-                    val f = (1f / (z + depthFar)).coerceIn(0f, n)
-                    Triple(n, f, computeAutoFrameCount(n, f, state).coerceIn(5, 9))
-                }
-                FocusAutoMode.MANUAL -> return@update state
-            }
-            state.copy(
-                lastMeasuredDiopter = centerDiopter,
-                nearDiopter = nearD,
-                farDiopter = farD,
-                focusFrameCount = frames,
-                autoFocusStatusLabel = formatAutoStatus(mode, nearD, frames, state.activeSubject != null)
-            )
-        }
-    }
-
-    private fun computeAutoFrameCount(nearD: Float, farD: Float, state: StackUiState): Int {
-        val rangeD = abs(nearD - farD)
-        if (rangeD < 0.05f || state.lensFocalLengthMm <= 0.1f || state.lensAperture <= 0.1f) {
-            return state.focusFrameCount
-        }
-        val cocMm = state.sensorDiagMm / 1500f
-        val stepD = (1000f * 2f * state.lensAperture * cocMm) / (state.lensFocalLengthMm * state.lensFocalLengthMm)
-        if (stepD <= 1e-4f) return state.focusFrameCount
-        return (kotlin.math.ceil(rangeD / stepD).toInt() + 1).coerceIn(3, 15)
-    }
-
-    private fun formatAutoStatus(mode: FocusAutoMode, nearD: Float, frames: Int, locked: Boolean): String = when (mode) {
-        FocusAutoMode.ALL_IN_FOCUS -> String.format(Locale.US, "All • %.1f D → ∞ (%df)", nearD, frames)
-        FocusAutoMode.HUMAN -> if (locked) "Human Locked • ${frames}f" else "Searching human…"
-        FocusAutoMode.PET -> if (locked) "Pet Locked • ${frames}f" else "Searching pet…"
-        FocusAutoMode.SUBJECT -> if (locked) "Subject • ${frames}f" else "Searching subject…"
-        FocusAutoMode.MANUAL -> ""
     }
 
     fun setEvStep(step: Float) {
@@ -896,60 +927,10 @@ class StackCamViewModel(application: Application) : AndroidViewModel(application
                         }
                     }
                 } else {
-                    var effNear = snapshot.nearDiopter
-                    var effFar = snapshot.farDiopter
-                    var effFrames = snapshot.focusFrameCount
-                    when (snapshot.focusAutoMode) {
-                        FocusAutoMode.ALL_IN_FOCUS -> {
-                            val anchor = snapshot.lastForegroundAnchor
-                            val fgD = if (snapshot.lastMeasuredDiopter < 0.2f) {
-                                cameraManager.probeDiopterAt(anchor.x, anchor.y, 250L)
-                            } else {
-                                snapshot.lastMeasuredDiopter
-                            }
-                            effNear = (fgD * 1.12f).coerceIn(0.4f, max(0.4f, snapshot.minFocusDistance))
-                            effFar = 0f
-                            effFrames = computeAutoFrameCount(effNear, effFar, snapshot).coerceIn(5, 12)
-                        }
-                        FocusAutoMode.HUMAN, FocusAutoMode.PET -> {
-                            val subj = snapshot.activeSubject
-                            val center = subj?.centerPoint ?: android.graphics.PointF(0.5f, 0.45f)
-                            val cD = cameraManager.probeDiopterAt(center.x, center.y, 250L)
-                            applyAutoSpanFromMeasuredDiopter(cD)
-                            val updated = _uiState.value
-                            effNear = updated.nearDiopter
-                            effFar = updated.farDiopter
-                            effFrames = updated.focusFrameCount.coerceIn(3, 5)
-                        }
-                        FocusAutoMode.SUBJECT -> {
-                            val subj = snapshot.activeSubject
-                            val box = subj?.normalizedBox
-                            val area = if (box != null) box.width() * box.height() else 0f
-                            if (box != null && area > 0.20f) {
-                                val dFront = cameraManager.probeDiopterAt(box.centerX(), (box.bottom - box.height() * 0.2f).coerceIn(0f, 1f), 150L)
-                                val dBack = cameraManager.probeDiopterAt(box.centerX(), (box.top + box.height() * 0.2f).coerceIn(0f, 1f), 150L)
-                                val hi = max(dFront, dBack)
-                                val lo = kotlin.math.min(dFront, dBack)
-                                effNear = (hi * 1.08f).coerceIn(0f, max(0.1f, snapshot.minFocusDistance))
-                                effFar = (lo * 0.92f).coerceIn(0f, effNear)
-                                effFrames = computeAutoFrameCount(effNear, effFar, snapshot).coerceIn(5, 9)
-                            } else {
-                                val center = subj?.centerPoint ?: android.graphics.PointF(0.5f, 0.5f)
-                                val cD = cameraManager.probeDiopterAt(center.x, center.y, 250L)
-                                applyAutoSpanFromMeasuredDiopter(cD)
-                                val updated = _uiState.value
-                                effNear = updated.nearDiopter
-                                effFar = updated.farDiopter
-                                effFrames = updated.focusFrameCount.coerceIn(5, 9)
-                            }
-                        }
-                        FocusAutoMode.MANUAL -> Unit
-                    }
-
                     cameraManager.captureFocusBracket(
-                        nearDiopter = effNear,
-                        farDiopter = effFar,
-                        frameCount = effFrames,
+                        nearDiopter = snapshot.nearDiopter,
+                        farDiopter = snapshot.farDiopter,
+                        frameCount = snapshot.focusFrameCount,
                         isRawEnabled = snapshot.isRawEnabled,
                         hdrEvStep = if (isHybrid) snapshot.evStep else null,
                         sessionTimestampOverride = sessionTimestamp,
@@ -1233,6 +1214,13 @@ class StackCamViewModel(application: Application) : AndroidViewModel(application
                         isMaxResPixelMode = false
                     )
                     SessionStore.saveMetadata(sessionDir, meta)
+                    if (snapshot.isRawEnabled && snapshot.supportsRaw) {
+                        val rec = SessionRecord(sessionDir, meta)
+                        if (RawStorageManager.ensureMergedLinearDng(rec) && snapshot.autoDropSourceRaws) {
+                            RawStorageManager.compactKeepMergedRaw(appContext, rec)
+                        }
+                    }
+                    RawStorageManager.enforcePolicy(appContext, openSessionName = sessionDir.name)
                     sessionCommitted = true
                     Log.i(
                         "StackCamPerf",

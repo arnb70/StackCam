@@ -518,7 +518,9 @@ Java_com_arnab_stackcam_NativeStacker_alignAndFocusStack(
     jlongArray timingsOutJni,
     jfloat noiseFloorScaleJni,
     jfloat alignRoiMarginJni,
-    jfloat maxScaleDeltaJni
+    jfloat maxScaleDeltaJni,
+    jint targetOutputWidthJni,
+    jint targetOutputHeightJni
 ) {
     const auto tTotal = Clock::now();
     try {
@@ -527,6 +529,8 @@ Java_com_arnab_stackcam_NativeStacker_alignAndFocusStack(
         const float noiseFloorScale = std::clamp(static_cast<float>(noiseFloorScaleJni), 0.4f, 3.0f);
         const double alignRoiMargin = std::clamp(static_cast<double>(alignRoiMarginJni), 0.05, 0.30);
         const double maxScaleDelta = std::clamp(static_cast<double>(maxScaleDeltaJni), 0.04, 0.20);
+        const int targetOutW = static_cast<int>(targetOutputWidthJni);
+        const int targetOutH = static_cast<int>(targetOutputHeightJni);
         cv::setNumThreads(workerThreads);
 
         const std::vector<std::string> paths = jstringArrayToVector(env, imagePaths);
@@ -747,6 +751,34 @@ Java_com_arnab_stackcam_NativeStacker_alignAndFocusStack(
         const long long alignMs = elapsedMs(tAlign);
         LOGI("[FocusStack] align (sequential ORB+ECC ref=%zu, borderMargin=%d,%d, crop=%d): %lld ms",
              refIdx, invalidMarginX, invalidMarginY, useAutoCrop ? 1 : 0, alignMs);
+
+        // Optional high-quality INTER_AREA downsample (e.g. 50MP->24MP 5632x4224, 64MP->32MP 6528x4896)
+        // right before Laplacian pyramid blending while RAW DNGs remain strictly untouched.
+        if (targetOutW > 0 && targetOutH > 0 &&
+            (targetOutW < refSize.width || targetOutH < refSize.height)) {
+            const double sx = static_cast<double>(targetOutW) / static_cast<double>(refSize.width);
+            const double sy = static_cast<double>(targetOutH) / static_cast<double>(refSize.height);
+            const cv::Size dstSize(targetOutW, targetOutH);
+            for (size_t i = 0; i < nFrames; ++i) {
+                cv::Mat down;
+                cv::resize(frames[i], down, dstSize, 0, 0, cv::INTER_AREA);
+                frames[i] = std::move(down);
+            }
+            if (useAutoCrop) {
+                const int cx = std::clamp(static_cast<int>(validCropRect.x * sx), 0, targetOutW - 1);
+                const int cy = std::clamp(static_cast<int>(validCropRect.y * sy), 0, targetOutH - 1);
+                const int cw = std::clamp(static_cast<int>(validCropRect.width * sx), 1, targetOutW - cx);
+                const int ch = std::clamp(static_cast<int>(validCropRect.height * sy), 1, targetOutH - cy);
+                validCropRect = cv::Rect(cx, cy, cw, ch);
+            } else {
+                validCropRect = cv::Rect(0, 0, targetOutW, targetOutH);
+            }
+            invalidMarginX = static_cast<int>(invalidMarginX * sx);
+            invalidMarginY = static_cast<int>(invalidMarginY * sy);
+            LOGI("[FocusStack] INTER_AREA downsample %dx%d -> %dx%d",
+                 refSize.width, refSize.height, targetOutW, targetOutH);
+            refSize = dstSize;
+        }
 
         // Standard low-RAM mode: dump aligned planes (JPEG q95) sequentially right after alignment
         // so frames can be freed aggressively during Laplacian pyramid folding.
@@ -1234,7 +1266,9 @@ Java_com_arnab_stackcam_NativeStacker_alignAndFocusStackYuv(
     jlongArray timingsOutJni,
     jfloat noiseFloorScaleJni,
     jfloat alignRoiMarginJni,
-    jfloat maxScaleDeltaJni
+    jfloat maxScaleDeltaJni,
+    jint targetOutputWidthJni,
+    jint targetOutputHeightJni
 ) {
     const auto tTotal = Clock::now();
     try {
@@ -1243,6 +1277,8 @@ Java_com_arnab_stackcam_NativeStacker_alignAndFocusStackYuv(
         const float noiseFloorScale = std::clamp(static_cast<float>(noiseFloorScaleJni), 0.4f, 3.0f);
         const double alignRoiMargin = std::clamp(static_cast<double>(alignRoiMarginJni), 0.05, 0.30);
         const double maxScaleDelta = std::clamp(static_cast<double>(maxScaleDeltaJni), 0.04, 0.20);
+        const int targetOutW = static_cast<int>(targetOutputWidthJni);
+        const int targetOutH = static_cast<int>(targetOutputHeightJni);
         const int w = static_cast<int>(widthJni);
         const int h = static_cast<int>(heightJni);
         cv::setNumThreads(workerThreads);
@@ -1434,6 +1470,33 @@ Java_com_arnab_stackcam_NativeStacker_alignAndFocusStackYuv(
         }
         const long long alignMs = elapsedMs(tAlign);
 
+        // Optional INTER_AREA downsample for MID tier (e.g. 50MP->24MP, 64MP->32MP)
+        cv::Size blendSize = refSize;
+        if (targetOutW > 0 && targetOutH > 0 && (targetOutW < w || targetOutH < h)) {
+            const double sx = static_cast<double>(targetOutW) / static_cast<double>(w);
+            const double sy = static_cast<double>(targetOutH) / static_cast<double>(h);
+            blendSize = cv::Size(targetOutW, targetOutH);
+            for (size_t i = 0; i < nFrames; ++i) {
+                cv::Mat downBgr, downY;
+                cv::resize(frames[i], downBgr, blendSize, 0, 0, cv::INTER_AREA);
+                cv::resize(yPlanes[i], downY, blendSize, 0, 0, cv::INTER_AREA);
+                frames[i] = std::move(downBgr);
+                yPlanes[i] = std::move(downY);
+            }
+            if (useAutoCrop) {
+                const int cx = std::clamp(static_cast<int>(validCropRect.x * sx), 0, targetOutW - 1);
+                const int cy = std::clamp(static_cast<int>(validCropRect.y * sy), 0, targetOutH - 1);
+                const int cw = std::clamp(static_cast<int>(validCropRect.width * sx), 1, targetOutW - cx);
+                const int ch = std::clamp(static_cast<int>(validCropRect.height * sy), 1, targetOutH - cy);
+                validCropRect = cv::Rect(cx, cy, cw, ch);
+            } else {
+                validCropRect = cv::Rect(0, 0, targetOutW, targetOutH);
+            }
+            invalidMarginX = static_cast<int>(invalidMarginX * sx);
+            invalidMarginY = static_cast<int>(invalidMarginY * sy);
+        }
+        const cv::Size activeRefSize = blendSize;
+
         // Dump planes sequentially on Standard RAM before merge
         long long seqDumpMs = 0;
         if (!highMemMode && !sessionPlanesDir.empty()) {
@@ -1450,8 +1513,8 @@ Java_com_arnab_stackcam_NativeStacker_alignAndFocusStackYuv(
         // 3. Direct Y-plane 0.5x Laplacian sharpness scoring + 5x5 median regularization
         const auto tMerge = Clock::now();
         int kPyramidLevels = 4;
-        while (kPyramidLevels < 6 && (std::min(w, h) >> kPyramidLevels) >= 64) ++kPyramidLevels;
-        const cv::Size scoreSize(std::max(1, w / 2), std::max(1, h / 2));
+        while (kPyramidLevels < 6 && (std::min(activeRefSize.width, activeRefSize.height) >> kPyramidLevels) >= 64) ++kPyramidLevels;
+        const cv::Size scoreSize(std::max(1, activeRefSize.width / 2), std::max(1, activeRefSize.height / 2));
         const int halfMx = invalidMarginX / 2, halfMy = invalidMarginY / 2;
         std::vector<cv::Mat> scoreMaps(nFrames);
         cv::Mat maxScore(scoreSize, CV_32F, cv::Scalar(-1.0f));
@@ -1559,13 +1622,13 @@ Java_com_arnab_stackcam_NativeStacker_alignAndFocusStackYuv(
         if (!deghostMaskPath.empty()) {
             cv::Mat mg = cv::imread(deghostMaskPath, cv::IMREAD_GRAYSCALE);
             if (!mg.empty()) {
-                cv::resize(mg, mg, refSize, 0, 0, cv::INTER_LINEAR);
+                cv::resize(mg, mg, activeRefSize, 0, 0, cv::INTER_LINEAR);
                 mg.convertTo(movingMaskF, CV_32F, 1.0 / 255.0);
             }
         }
 
         std::vector<cv::Mat> baseMasks(nFrames);
-        cv::Mat weightSum(refSize, CV_32F, cv::Scalar(0.0f));
+        cv::Mat weightSum(activeRefSize, CV_32F, cv::Scalar(0.0f));
         cv::Mat flatW = (1.0f - edgeConfidence) * uniformW;
         for (size_t i = 0; i < nFrames; ++i) {
             cv::Mat rawHalf = flatW + edgeConfidence.mul(rawWeightsHalf[i].mul(invRawSumHalf));
@@ -1575,7 +1638,7 @@ Java_com_arnab_stackcam_NativeStacker_alignAndFocusStackYuv(
             cv::bilateralFilter(rawHalf, bs, 9, 0.25, 7.0);
             cv::Mat halfM = gs.mul(1.0f - edgeConfidence) + bs.mul(edgeConfidence);
             cv::Mat fullM;
-            cv::resize(halfM, fullM, refSize, 0, 0, cv::INTER_LINEAR);
+            cv::resize(halfM, fullM, activeRefSize, 0, 0, cv::INTER_LINEAR);
             if (!movingMaskF.empty()) {
                 fullM = fullM.mul(1.0f - movingMaskF) + movingMaskF * ((i == bestRefIdx) ? 1.0f : 0.0f);
             }
@@ -1598,9 +1661,9 @@ Java_com_arnab_stackcam_NativeStacker_alignAndFocusStackYuv(
         }
 
         // Photometric gain/color matching in central valid ROI [0.92, 1.08]
-        const int pMx = std::clamp(static_cast<int>(w * alignRoiMargin), 0, w / 3);
-        const int pMy = std::clamp(static_cast<int>(h * alignRoiMargin), 0, h / 3);
-        const cv::Rect photoRoi(pMx, pMy, w - 2 * pMx, h - 2 * pMy);
+        const int pMx = std::clamp(static_cast<int>(activeRefSize.width * alignRoiMargin), 0, activeRefSize.width / 3);
+        const int pMy = std::clamp(static_cast<int>(activeRefSize.height * alignRoiMargin), 0, activeRefSize.height / 3);
+        const cv::Rect photoRoi(pMx, pMy, activeRefSize.width - 2 * pMx, activeRefSize.height - 2 * pMy);
         const cv::Scalar refMean = cv::mean(frames[bestRefIdx](photoRoi));
         std::vector<cv::Scalar> gains(nFrames, cv::Scalar(1.0, 1.0, 1.0));
         for (size_t i = 0; i < nFrames; ++i) {

@@ -63,7 +63,9 @@ object NativeStacker {
         timingsOut: LongArray? = null,
         noiseFloorScale: Float = 1.0f,
         alignRoiMargin: Float = 0.12f,
-        maxScaleDelta: Float = 0.10f
+        maxScaleDelta: Float = 0.10f,
+        targetOutputWidth: Int = 0,
+        targetOutputHeight: Int = 0
     ): Boolean
 
     /**
@@ -90,7 +92,9 @@ object NativeStacker {
         timingsOut: LongArray? = null,
         noiseFloorScale: Float = 1.0f,
         alignRoiMargin: Float = 0.12f,
-        maxScaleDelta: Float = 0.10f
+        maxScaleDelta: Float = 0.10f,
+        targetOutputWidth: Int = 0,
+        targetOutputHeight: Int = 0
     ): Boolean
 
     /**

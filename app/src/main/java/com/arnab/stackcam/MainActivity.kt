@@ -70,6 +70,9 @@ class MainActivity : ComponentActivity() {
             supportsHiResMode = cameraManager.supportsHiResMode,
             isHiResEnabled = cameraManager.isHiResEnabled,
             hiResLabel = cameraManager.hiResSize?.let { "${it.width}×${it.height}" },
+            resolutionOptions = cameraManager.resolutionOptions,
+            selectedResolutionTier = cameraManager.activeResolutionOption?.tier
+                ?: com.arnab.stackcam.camera.ResolutionTier.STANDARD,
             lensFocalLengthMm = cameraManager.activeModule?.focalLengthMm ?: 6.9f,
             lensAperture = cameraManager.lensAperture,
             sensorDiagMm = cameraManager.sensorDiagMm
@@ -150,6 +153,9 @@ class MainActivity : ComponentActivity() {
                                             supportsHiResMode = cameraManager.supportsHiResMode,
                                             isHiResEnabled = cameraManager.isHiResEnabled,
                                             hiResLabel = cameraManager.hiResSize?.let { "${it.width}×${it.height}" },
+                                            resolutionOptions = cameraManager.resolutionOptions,
+                                            selectedResolutionTier = cameraManager.activeResolutionOption?.tier
+                                                ?: com.arnab.stackcam.camera.ResolutionTier.STANDARD,
                                             lensFocalLengthMm = switched.focalLengthMm,
                                             lensAperture = cameraManager.lensAperture,
                                             sensorDiagMm = cameraManager.sensorDiagMm
@@ -158,6 +164,7 @@ class MainActivity : ComponentActivity() {
                                 }
                             )
                         },
+                        onSelectResolutionTier = { tier -> viewModel.selectResolutionTier(cameraManager, tier) },
                         onToggleHiRes = { viewModel.toggleHiRes(cameraManager) },
                         onOpenCalibrationDialog = { viewModel.setShowCalibrationDialog(true) },
                         onDismissCalibrationDialog = { viewModel.setShowCalibrationDialog(false) },

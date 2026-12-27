@@ -77,6 +77,7 @@ import com.arnab.stackcam.ProcessingState
 import com.arnab.stackcam.RangePickerStep
 import com.arnab.stackcam.StackUiState
 import com.arnab.stackcam.camera.CameraModule
+import com.arnab.stackcam.camera.ResolutionTier
 import com.arnab.stackcam.ui.theme.StackObsidian
 import com.arnab.stackcam.ui.theme.StackSurface
 import com.arnab.stackcam.ui.theme.StackSurfaceVariant
@@ -102,6 +103,7 @@ fun StackCamScreen(
     onToggleRangePicker: () -> Unit,
     onCancelRangePicker: () -> Unit,
     onSelectCameraModule: (CameraModule) -> Unit,
+    onSelectResolutionTier: (ResolutionTier) -> Unit,
     onToggleHiRes: () -> Unit,
     onOpenCalibrationDialog: () -> Unit,
     onDismissCalibrationDialog: () -> Unit,
@@ -259,6 +261,7 @@ fun StackCamScreen(
                 onHdrEnabledChange = onHdrEnabledChange,
                 onEvStepChange = onEvStepChange,
                 onToggleRangePicker = onToggleRangePicker,
+                onSelectResolutionTier = onSelectResolutionTier,
                 onFocusDragStateChange = { dragging -> isDraggingFocusSlider = dragging }
             )
 
@@ -556,6 +559,10 @@ private fun CalibrationDialog(
                                 val activeMark = if (mod.selectionKey == uiState.selectedModuleId) "● " else ""
                                 val physPart = if (mod.physicalId != null) "/p${mod.physicalId}" else ""
                                 val rawPart = if (mod.supportsRaw) "RAW" else "noRAW"
+                                val defYuvStr = mod.defaultYuvMax?.let { "${it.width}×${it.height}" } ?: "-"
+                                val defRawStr = mod.defaultRawMax?.let { "${it.width}×${it.height}" } ?: "-"
+                                val maxYuvStr = mod.maxResYuvMax?.let { "${it.width}×${it.height}" } ?: "-"
+                                val maxRawStr = mod.maxResRawMax?.let { "${it.width}×${it.height}" } ?: "-"
                                 Text(
                                     text = "$activeMark${mod.label}  id=${mod.id}$physPart  " +
                                         String.format(
@@ -565,7 +572,7 @@ private fun CalibrationDialog(
                                             mod.eqFocalLength35mm,
                                             mod.minFocusDistance,
                                             rawPart
-                                        ),
+                                        ) + "\n   Def: $defYuvStr / R:$defRawStr | Max: $maxYuvStr / R:$maxRawStr",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = if (mod.selectionKey == uiState.selectedModuleId) {
                                         MaterialTheme.colorScheme.primary
@@ -968,6 +975,7 @@ private fun UnifiedStackControlDrawer(
     onHdrEnabledChange: (Boolean) -> Unit,
     onEvStepChange: (Float) -> Unit,
     onToggleRangePicker: () -> Unit,
+    onSelectResolutionTier: (ResolutionTier) -> Unit,
     onFocusDragStateChange: (Boolean) -> Unit
 ) {
     val enabled = !uiState.isBusy
@@ -1121,6 +1129,38 @@ private fun UnifiedStackControlDrawer(
                     fontWeight = FontWeight.Medium,
                     color = StackTextPrimary
                 )
+                if (uiState.resolutionOptions.isNotEmpty()) {
+                    Row(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(50))
+                            .background(StackSurfaceVariant)
+                            .padding(2.dp),
+                        horizontalArrangement = Arrangement.spacedBy(2.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        uiState.resolutionOptions.forEach { opt ->
+                            val selected = opt.tier == uiState.selectedResolutionTier
+                            Surface(
+                                shape = RoundedCornerShape(50),
+                                color = if (selected) MaterialTheme.colorScheme.primary else Color.Transparent,
+                                modifier = Modifier
+                                    .alpha(if (opt.available) 1f else 0.35f)
+                                    .clip(RoundedCornerShape(50))
+                                    .clickable(enabled = enabled && opt.available) {
+                                        onSelectResolutionTier(opt.tier)
+                                    }
+                            ) {
+                                Text(
+                                    text = "${opt.megapixels}MP",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                    color = if (selected) MaterialTheme.colorScheme.onPrimary else StackTextPrimary,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                                )
+                            }
+                        }
+                    }
+                }
                 Switch(
                     checked = uiState.isHdrEnabled,
                     onCheckedChange = onHdrEnabledChange,

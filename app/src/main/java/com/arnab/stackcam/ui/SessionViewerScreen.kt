@@ -734,6 +734,13 @@ fun SessionViewerScreen(
                                         color = MaterialTheme.colorScheme.primary
                                     )
                                 }
+                                activeRecord.metadata.resolutionSummary?.let { resSummary ->
+                                    Text(
+                                        text = "Resolution: $resSummary",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = StackTextSecondary
+                                    )
+                                }
                                 Text(
                                     text = "Session size: ${SessionStore.formatSizeMb(activeRecord.sizeBytes)} • All sessions: ${SessionStore.formatSizeMb(totalSessionsSizeBytes)}",
                                     style = MaterialTheme.typography.labelSmall,

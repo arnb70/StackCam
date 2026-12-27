@@ -40,8 +40,24 @@ data class SessionMetadata(
     val eqFocalLength35mm: Float = 0f,
     val sensorProfile: String = "",
     val oisEnabled: Boolean = false,
-    val hiResEnabled: Boolean = false
+    val hiResEnabled: Boolean = false,
+    val resolutionWidth: Int = 0,
+    val resolutionHeight: Int = 0,
+    val resolutionMegapixels: Int = 0,
+    val isMaxResPixelMode: Boolean = false
 ) {
+    val resolutionSummary: String?
+        get() = when {
+            resolutionMegapixels > 0 && resolutionWidth > 0 && resolutionHeight > 0 ->
+                if (isMaxResPixelMode) {
+                    "${resolutionMegapixels}MP Max • ${resolutionWidth}×${resolutionHeight}"
+                } else {
+                    "${resolutionMegapixels}MP • ${resolutionWidth}×${resolutionHeight}"
+                }
+            resolutionMegapixels > 0 -> "${resolutionMegapixels}MP"
+            else -> null
+        }
+
     val lensSummary: String?
         get() = when {
             cameraLabel.isNotBlank() && eqFocalLength35mm > 0f ->
@@ -84,6 +100,10 @@ data class SessionMetadata(
         if (sensorProfile.isNotBlank()) put("sensor_profile", sensorProfile)
         put("ois_enabled", oisEnabled)
         put("hi_res_enabled", hiResEnabled)
+        if (resolutionWidth > 0) put("resolution_width", resolutionWidth)
+        if (resolutionHeight > 0) put("resolution_height", resolutionHeight)
+        if (resolutionMegapixels > 0) put("resolution_megapixels", resolutionMegapixels)
+        put("is_max_res_pixel_mode", isMaxResPixelMode)
         if (rawFileNames.isNotEmpty()) {
             put("raw_files", JSONArray().apply { rawFileNames.forEach(::put) })
         }
@@ -156,7 +176,11 @@ data class SessionMetadata(
                 eqFocalLength35mm = json.optDouble("eq_focal_length_35mm", 0.0).toFloat(),
                 sensorProfile = json.optString("sensor_profile", ""),
                 oisEnabled = json.optBoolean("ois_enabled", false),
-                hiResEnabled = json.optBoolean("hi_res_enabled", false)
+                hiResEnabled = json.optBoolean("hi_res_enabled", false),
+                resolutionWidth = json.optInt("resolution_width", 0),
+                resolutionHeight = json.optInt("resolution_height", 0),
+                resolutionMegapixels = json.optInt("resolution_megapixels", 0),
+                isMaxResPixelMode = json.optBoolean("is_max_res_pixel_mode", false)
             )
         }
     }
@@ -216,8 +240,9 @@ object SessionStore {
     const val FOCUS_MAP_FILE = "focus_map.png"
     const val META_FILE = "meta.json"
 
-    // 1.5 GB preflight safety threshold for full-RAW multi-frame bursts
+    // 1.5 GB preflight safety threshold for standard RAW bursts; 3.0 GB for MID/MAX max-res RAW bursts
     const val MIN_RAW_FREE_BYTES: Long = 1_536L * 1024L * 1024L
+    const val MIN_MAX_RES_RAW_FREE_BYTES: Long = 3_072L * 1024L * 1024L
 
     fun sessionsRoot(context: Context): File {
         val extBase = context.getExternalFilesDir(null)

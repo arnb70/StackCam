@@ -55,6 +55,23 @@ import kotlin.math.pow
 import kotlin.math.roundToInt
 import kotlin.math.roundToLong
 
+enum class ResolutionTier(val label: String) {
+    STANDARD("Std"),
+    MID("Mid"),
+    MAX("Max")
+}
+
+data class LensResolutionOption(
+    val tier: ResolutionTier,
+    val yuvSize: Size,
+    val targetOutputSize: Size,
+    val rawSize: Size?,
+    val isMaxResPixelMode: Boolean,
+    val requiresDownsample: Boolean,
+    val megapixels: Int,
+    val available: Boolean
+)
+
 data class CameraModule(
     val id: String,
     val physicalId: String?,
@@ -65,7 +82,11 @@ data class CameraModule(
     val supportsManualControl: Boolean,
     val supportsRaw: Boolean,
     val isFixedFocus: Boolean,
-    val hardwareLevel: Int = CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_LEGACY
+    val hardwareLevel: Int = CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_LEGACY,
+    val defaultYuvMax: Size? = null,
+    val defaultRawMax: Size? = null,
+    val maxResYuvMax: Size? = null,
+    val maxResRawMax: Size? = null
 ) {
     val selectionKey: String
         get() = if (physicalId != null) "$id:$physicalId" else id
@@ -170,6 +191,11 @@ class Camera2BracketingManager(private val context: Context) {
         private set
     var isHiResEnabled: Boolean = false
         private set
+    var resolutionOptions: List<LensResolutionOption> = emptyList()
+        private set
+    var activeResolutionOption: LensResolutionOption? = null
+        private set
+    private val selectedTierByLensKey = mutableMapOf<String, ResolutionTier>()
     var supportsEdgeOff: Boolean = false
         private set
     var supportsEdgeMinimal: Boolean = false
@@ -367,7 +393,19 @@ class Camera2BracketingManager(private val context: Context) {
                     (level == CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_FULL ||
                         level == CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_3)
                 val streamMap = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+                val defYuvMax = streamMap?.getOutputSizes(ImageFormat.YUV_420_888)
+                    ?.maxByOrNull { it.width.toLong() * it.height.toLong() }
                 val rawSizes = streamMap?.getOutputSizes(ImageFormat.RAW_SENSOR)
+                val defRawMax = rawSizes?.maxByOrNull { it.width.toLong() * it.height.toLong() }
+                val maxResMap = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP_MAXIMUM_RESOLUTION)
+                } else {
+                    null
+                }
+                val mrYuvMax = maxResMap?.getOutputSizes(ImageFormat.YUV_420_888)
+                    ?.maxByOrNull { it.width.toLong() * it.height.toLong() }
+                val mrRawMax = maxResMap?.getOutputSizes(ImageFormat.RAW_SENSOR)
+                    ?.maxByOrNull { it.width.toLong() * it.height.toLong() }
                 val hasRaw = caps.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_RAW) &&
                     rawSizes != null && rawSizes.isNotEmpty()
                 val minFocusD = chars.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f
@@ -378,7 +416,8 @@ class Camera2BracketingManager(private val context: Context) {
                     "Discovered rear candidate id=$logicalId phys=${physicalId ?: "-"} " +
                         "focal=${String.format(Locale.US, "%.2f", focalMm)}mm " +
                         "eq35=${String.format(Locale.US, "%.1f", eq35)}mm " +
-                        "hwLevel=$level minFocusD=$minFocusD raw=$hasRaw manual=$hasManual"
+                        "hwLevel=$level minFocusD=$minFocusD raw=$hasRaw manual=$hasManual " +
+                        "defYuv=$defYuvMax defRaw=$defRawMax maxYuv=$mrYuvMax maxRaw=$mrRawMax"
                 )
                 rawCandidates.add(
                     RawCandidate(logicalId, physicalId, chars, focalMm, eq35, level, hasManual, hasRaw, minFocusD)
@@ -471,6 +510,12 @@ class Camera2BracketingManager(private val context: Context) {
                     abs(zoom - zoom.roundToInt()) <= 0.18f -> "${zoom.roundToInt()}x"
                     else -> String.format(Locale.US, "%.1fx", zoom)
                 }
+                val candMap = cand.chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+                val candMaxMap = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    cand.chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP_MAXIMUM_RESOLUTION)
+                } else {
+                    null
+                }
                 CameraModule(
                     id = cand.id,
                     physicalId = cand.physicalId,
@@ -481,7 +526,15 @@ class Camera2BracketingManager(private val context: Context) {
                     supportsManualControl = cand.hasManual,
                     supportsRaw = cand.hasRaw,
                     isFixedFocus = cand.minFocusD <= 0f,
-                    hardwareLevel = cand.level
+                    hardwareLevel = cand.level,
+                    defaultYuvMax = candMap?.getOutputSizes(ImageFormat.YUV_420_888)
+                        ?.maxByOrNull { it.width.toLong() * it.height.toLong() },
+                    defaultRawMax = candMap?.getOutputSizes(ImageFormat.RAW_SENSOR)
+                        ?.maxByOrNull { it.width.toLong() * it.height.toLong() },
+                    maxResYuvMax = candMaxMap?.getOutputSizes(ImageFormat.YUV_420_888)
+                        ?.maxByOrNull { it.width.toLong() * it.height.toLong() },
+                    maxResRawMax = candMaxMap?.getOutputSizes(ImageFormat.RAW_SENSOR)
+                        ?.maxByOrNull { it.width.toLong() * it.height.toLong() }
                 )
             }
 
@@ -607,6 +660,129 @@ class Camera2BracketingManager(private val context: Context) {
                 supportsHiResMode = true
                 hiResSize = maxYuv
             }
+        }
+
+        // Build 3 native 4:3 resolution tiers (12/24/50MP on 50MP sensors, 16/32/64MP on 64MP sensors)
+        // defaulting to MID (24MP / 32MP) whenever available.
+        val defYuvSizes = streamMap?.getOutputSizes(ImageFormat.YUV_420_888)?.toList().orEmpty()
+        val defRawMax = streamMap?.getOutputSizes(ImageFormat.RAW_SENSOR)
+            ?.maxByOrNull { it.width.toLong() * it.height.toLong() }
+        val maxResMapTier = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP_MAXIMUM_RESOLUTION)
+        } else {
+            null
+        }
+        val mrYuvSizes = maxResMapTier?.getOutputSizes(ImageFormat.YUV_420_888)?.toList().orEmpty()
+        val mrRawMax = maxResMapTier?.getOutputSizes(ImageFormat.RAW_SENSOR)
+            ?.maxByOrNull { it.width.toLong() * it.height.toLong() }
+
+        val stdMp = ((defaultCaptureSize.width.toLong() * defaultCaptureSize.height.toLong()) / 1_000_000.0).roundToInt()
+        val stdOpt = LensResolutionOption(
+            tier = ResolutionTier.STANDARD,
+            yuvSize = defaultCaptureSize,
+            targetOutputSize = defaultCaptureSize,
+            rawSize = defRawMax,
+            isMaxResPixelMode = false,
+            requiresDownsample = false,
+            megapixels = stdMp.coerceAtLeast(1),
+            available = true
+        )
+
+        val mr43 = mrYuvSizes.filter { s ->
+            val r = s.width.toDouble() / max(1, s.height).toDouble()
+            abs(r - (4.0 / 3.0)) < 0.06
+        }.ifEmpty { mrYuvSizes }
+        val maxCandidate = mr43.maxByOrNull { it.width.toLong() * it.height.toLong() }
+        val hasMaxRes = maxCandidate != null &&
+            maxCandidate.width.toLong() * maxCandidate.height.toLong() >
+            defaultCaptureSize.width.toLong() * defaultCaptureSize.height.toLong() * 3 / 2
+        val maxMp = if (hasMaxRes && maxCandidate != null) {
+            ((maxCandidate.width.toLong() * maxCandidate.height.toLong()) / 1_000_000.0).roundToInt()
+        } else {
+            if (stdMp >= 15) 64 else 50
+        }
+
+        val maxOpt = LensResolutionOption(
+            tier = ResolutionTier.MAX,
+            yuvSize = if (hasMaxRes && maxCandidate != null) maxCandidate else defaultCaptureSize,
+            targetOutputSize = if (hasMaxRes && maxCandidate != null) maxCandidate else defaultCaptureSize,
+            rawSize = if (hasMaxRes) mrRawMax else null,
+            isMaxResPixelMode = hasMaxRes,
+            requiresDownsample = false,
+            megapixels = maxMp,
+            available = hasMaxRes
+        )
+
+        val midTargetMp = if (stdMp >= 15 || maxMp >= 60) 32 else 24
+        val midTargetSize = if (midTargetMp == 32) Size(6528, 4896) else Size(5632, 4224)
+        val midTargetPx = midTargetMp * 1_000_000.0
+        val nativeDefMid = defYuvSizes.filter { s ->
+            val px = s.width.toDouble() * s.height.toDouble()
+            val r = s.width.toDouble() / max(1, s.height).toDouble()
+            abs(r - (4.0 / 3.0)) < 0.06 && abs(px - midTargetPx) / midTargetPx <= 0.15
+        }.maxByOrNull { it.width.toLong() * it.height.toLong() }
+        val nativeMrMid = mrYuvSizes.filter { s ->
+            val px = s.width.toDouble() * s.height.toDouble()
+            val r = s.width.toDouble() / max(1, s.height).toDouble()
+            abs(r - (4.0 / 3.0)) < 0.06 && abs(px - midTargetPx) / midTargetPx <= 0.15
+        }.maxByOrNull { it.width.toLong() * it.height.toLong() }
+
+        val midOpt = when {
+            nativeDefMid != null -> LensResolutionOption(
+                tier = ResolutionTier.MID,
+                yuvSize = nativeDefMid,
+                targetOutputSize = nativeDefMid,
+                rawSize = defRawMax,
+                isMaxResPixelMode = false,
+                requiresDownsample = false,
+                megapixels = midTargetMp,
+                available = true
+            )
+            nativeMrMid != null -> LensResolutionOption(
+                tier = ResolutionTier.MID,
+                yuvSize = nativeMrMid,
+                targetOutputSize = nativeMrMid,
+                rawSize = mrRawMax,
+                isMaxResPixelMode = true,
+                requiresDownsample = false,
+                megapixels = midTargetMp,
+                available = true
+            )
+            hasMaxRes && maxCandidate != null -> LensResolutionOption(
+                tier = ResolutionTier.MID,
+                yuvSize = maxCandidate,
+                targetOutputSize = midTargetSize,
+                rawSize = mrRawMax,
+                isMaxResPixelMode = true,
+                requiresDownsample = true,
+                megapixels = midTargetMp,
+                available = true
+            )
+            else -> LensResolutionOption(
+                tier = ResolutionTier.MID,
+                yuvSize = defaultCaptureSize,
+                targetOutputSize = defaultCaptureSize,
+                rawSize = defRawMax,
+                isMaxResPixelMode = false,
+                requiresDownsample = false,
+                megapixels = midTargetMp,
+                available = false
+            )
+        }
+
+        resolutionOptions = listOf(stdOpt, midOpt, maxOpt)
+        val remembered = selectedTierByLensKey[module.selectionKey]
+        val defaultTier = when {
+            remembered != null && resolutionOptions.any { it.tier == remembered && it.available } -> remembered
+            midOpt.available -> ResolutionTier.MID
+            else -> ResolutionTier.STANDARD
+        }
+        val chosenOpt = resolutionOptions.firstOrNull { it.tier == defaultTier } ?: stdOpt
+        activeResolutionOption = chosenOpt
+        captureSize = chosenOpt.yuvSize
+        isHiResEnabled = chosenOpt.isMaxResPixelMode
+        if (chosenOpt.rawSize != null) {
+            rawSize = chosenOpt.rawSize
         }
 
         calibrationInfo = CalibrationManager.inspectCharacteristics(chars, supportsLensShadingMap)
@@ -991,15 +1167,28 @@ class Camera2BracketingManager(private val context: Context) {
         stopBackgroundThread()
     }
 
-    fun setHiResEnabled(enabled: Boolean) {
+    fun setResolutionTier(tier: ResolutionTier, onNotice: ((String) -> Unit)? = null) {
         if (isCapturing.get()) return
-        val wantHiRes = enabled && supportsHiResMode && hiResSize != null
-        isHiResEnabled = wantHiRes
-        captureSize = if (wantHiRes) hiResSize!! else defaultCaptureSize
+        val opt = resolutionOptions.firstOrNull { it.tier == tier && it.available } ?: return
+        activeModule?.let { selectedTierByLensKey[it.selectionKey] = tier }
+        activeResolutionOption = opt
+        captureSize = opt.yuvSize
+        isHiResEnabled = opt.isMaxResPixelMode
+        val fallbackRaw = activeModule?.defaultRawMax
+        if (opt.isMaxResPixelMode && sessionIncludesRaw && opt.rawSize == null) {
+            rawSize = fallbackRaw
+            onNotice?.invoke("Max-res RAW unavailable on ${activeModule?.label ?: "lens"} — using default RAW/YUV")
+        } else if (opt.rawSize != null) {
+            rawSize = opt.rawSize
+        }
         val surface = activeSurfaceTexture ?: return
         if (cameraDevice != null) {
-            startPreview(surface, sessionIncludesRaw, isPeakingEnabled.get())
+            startPreview(surface, sessionIncludesRaw && rawSize != null, isPeakingEnabled.get())
         }
+    }
+
+    fun setHiResEnabled(enabled: Boolean) {
+        setResolutionTier(if (enabled) ResolutionTier.MAX else ResolutionTier.STANDARD)
     }
 
     private fun applySensorProfileToRequest(
@@ -1378,7 +1567,7 @@ class Camera2BracketingManager(private val context: Context) {
         activeSessionRawDir = if (useRaw) sessionRawDir else null
         activeSavedRawFiles.clear()
         activeYuvFrames.clear()
-        val useDirectYuv = deviceTier.isHighMemDevice && !isHiResEnabled
+        val useDirectYuv = deviceTier.isHighMemDevice && !(activeResolutionOption?.isMaxResPixelMode ?: isHiResEnabled)
         captureYuvDirect.set(useDirectYuv)
         activeImuSamples.clear()
         activeShakeScores.clear()

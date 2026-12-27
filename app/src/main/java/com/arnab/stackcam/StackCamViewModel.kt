@@ -557,13 +557,14 @@ class StackCamViewModel(application: Application) : AndroidViewModel(application
                     RawStorageManager.ensureMergedLinearDng(record)
                     val mergedDng = RawStorageManager.mergedDngFile(record)
                     if (mergedDng.exists() && mergedDng.length() > 0L) {
+                        val outName = if (allInFocus) "StackCam_AllFocus_$ts.dng" else "StackCam_Merged_$ts.dng"
                         val uri = HeifEncoder.publishDngToDcim(
                             getApplication(),
                             mergedDng,
-                            "StackCam_Merged_$ts.dng"
+                            outName
                         )
                         return@withContext if (uri != null) {
-                            if (allInFocus) "Saved 16-bit Merged DNG to DCIM/StackCam"
+                            if (allInFocus) "All-in-Focus DNG saved to DCIM/StackCam"
                             else "Source RAWs compacted — exported All-in-Focus DNG"
                         } else null
                     }

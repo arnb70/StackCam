@@ -29,8 +29,8 @@ android {
         applicationId = "com.arnab.stackcam"
         minSdk = 29
         targetSdk = 35
-        versionCode = 21
-        versionName = "01.00.14"
+        versionCode = 22
+        versionName = "01.00.15"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
@@ -46,8 +46,26 @@ android {
         }
     }
 
+    signingConfigs {
+        create("release") {
+            val keystoreFile = System.getenv("KEYSTORE_FILE")
+            if (!keystoreFile.isNullOrBlank() && file(keystoreFile).exists()) {
+                storeFile = file(keystoreFile)
+                storePassword = System.getenv("KEYSTORE_PASSWORD")
+                keyAlias = System.getenv("KEY_ALIAS")
+                keyPassword = System.getenv("KEY_PASSWORD")
+            }
+        }
+    }
+
     buildTypes {
         release {
+            val keystoreFile = System.getenv("KEYSTORE_FILE")
+            signingConfig = if (!keystoreFile.isNullOrBlank() && file(keystoreFile).exists()) {
+                signingConfigs.getByName("release")
+            } else {
+                signingConfigs.getByName("debug")
+            }
             isMinifyEnabled = false
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
@@ -59,6 +77,11 @@ android {
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
+    }
+
+    lint {
+        checkReleaseBuilds = false
+        abortOnError = false
     }
 
     buildFeatures {

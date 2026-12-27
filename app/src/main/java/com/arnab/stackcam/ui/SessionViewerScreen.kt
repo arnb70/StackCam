@@ -948,6 +948,39 @@ fun SessionViewerScreen(
                         }
                     }
 
+                    // All-in-Focus 2-button export row (matches Refocus tab styling)
+                    AnimatedVisibility(visible = viewerMode == ViewerMode.ALL_IN_FOCUS) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            TactilePillButton(
+                                text = "Export Rack MP4",
+                                isActive = false,
+                                enabled = canRefocus,
+                                height = 34.dp,
+                                fontSize = 11.sp,
+                                modifier = Modifier.weight(1f),
+                                onClick = { onExportFocusRackMp4(activeRecord, 0, activeRecord.metadata.frameCount - 1) }
+                            )
+                            TactilePillButton(
+                                text = "Export All-in-Focus",
+                                isActive = true,
+                                height = 34.dp,
+                                fontSize = 11.sp,
+                                modifier = Modifier.weight(1f),
+                                onClick = {
+                                    val detail = RawStorageManager.sessionDetail(activeRecord)
+                                    if (detail.sourceRawBytes + detail.mergedRawBytes > 0L) {
+                                        showExportSheet = true
+                                    } else {
+                                        onExportMergedHeic(activeRecord)
+                                    }
+                                }
+                            )
+                        }
+                    }
+
                     // Dual-Thumb Selective Focus Bracketing Bar + Offline Auto Subject
                     AnimatedVisibility(visible = viewerMode != ViewerMode.ALL_IN_FOCUS && canRefocus) {
                         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {

@@ -1,0 +1,53 @@
+# Gradle / Build outputs
+.gradle/
+.kotlin/
+build/
+app/build/
+out/
+
+# Local machine configuration
+local.properties
+
+# Android Studio / IntelliJ
+.idea/
+*.iml
+*.ipr
+*.iws
+.navigation/
+.externalNativeBuild/
+
+# NDK / CMake
+app/.cxx/
+.cxx/
+*.so
+*.o
+*.a
+obj/
+
+# Packaged binaries & signing
+*.apk
+*.aab
+*.ap_
+*.dex
+*.jks
+*.keystore
+
+# Logs & crash reports
+*.log
+hs_err_pid*
+
+# Temporary image caches & raw capture buffers
+temp_images/
+stack_cache/
+stack_tmp/
+**/stack_tmp/
+captures/
+**/cache/
+*.stacktmp
+*.tmp
+*.dng
+*.raw
+
+# OS artifacts
+.DS_Store
+Thumbs.db

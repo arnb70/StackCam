@@ -1,0 +1,1277 @@
+package com.arnab.stackcam.camera
+
+import android.annotation.SuppressLint
+import android.content.Context
+import android.graphics.ImageFormat
+import android.graphics.Rect
+import android.graphics.SurfaceTexture
+import android.graphics.YuvImage
+import android.hardware.camera2.CameraAccessException
+import android.hardware.camera2.CameraCaptureSession
+import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraDevice
+import android.hardware.camera2.CameraManager
+import android.hardware.camera2.CaptureRequest
+import android.hardware.camera2.CaptureResult
+import android.hardware.camera2.TotalCaptureResult
+import android.hardware.camera2.params.ColorSpaceTransform
+import android.hardware.camera2.params.MeteringRectangle
+import android.hardware.camera2.params.RggbChannelVector
+import android.media.Image
+import android.media.ImageReader
+import android.os.Handler
+import android.os.HandlerThread
+import android.os.SystemClock
+import android.util.Log
+import android.util.Range
+import android.util.Size
+import android.view.Surface
+import com.arnab.stackcam.storage.GallerySaver
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import java.io.File
+import java.io.FileOutputStream
+import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import kotlin.math.abs
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.pow
+import kotlin.math.roundToInt
+import kotlin.math.roundToLong
+
+data class DarkCaptureBatch(
+    val framePaths: List<String>,
+    val iso: Int,
+    val exposureTimeNs: Long
+)
+
+data class BracketCaptureResult(
+    val framePaths: List<String>,
+    val imuHomographies: FloatArray?,
+    val shakeScores: FloatArray?,
+    val sensorBundle: SensorFusionBundle = SensorFusionBundle(emptyList())
+)
+
+/**
+ * Low-level Camera2 capture engine supporting deterministic focus bracketing,
+ * exposure bracketing (HDR EV steps or fixed-exposure noise reduction),
+ * optional dual-output RAW (DNG) capture with hardware lens shading maps,
+ * and dark-frame sensor calibration captures.
+ */
+class Camera2BracketingManager(private val context: Context) {
+
+    companion object {
+        private const val TAG = "Camera2Bracketing"
+        const val EXPOSURE_MODE_HDR = 0
+        const val EXPOSURE_MODE_NOISE_REDUCTION = 1
+
+        private const val MAX_CAPTURE_PIXELS = 16_500_000L
+        private const val JPEG_QUALITY = 98
+        private const val IMAGE_READER_MAX_IMAGES = 4
+        private const val RAW_IMAGE_READER_MAX_IMAGES = 2
+        private const val LENS_STATIONARY_TIMEOUT_MS = 600L
+        private const val SINGLE_CAPTURE_TIMEOUT_MS = 5_000L
+        private const val BURST_TIMEOUT_MS = 18_000L
+        private const val DEFAULT_EXPOSURE_NS = 16_666_667L
+        private const val DEFAULT_ISO = 100
+    }
+
+    private val cameraManager: CameraManager =
+        context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
+    private val imuTracker = ImuMotionTracker(context)
+
+    val hasMotionSensors: Boolean
+        get() = imuTracker.hasMotionSensors
+    val imuSensorDescription: String
+        get() = imuTracker.sensorDescription
+
+    private var backgroundThread: HandlerThread? = null
+    private var backgroundHandler: Handler? = null
+
+    private var cameraId: String? = null
+    private var cameraDevice: CameraDevice? = null
+    private var captureSession: CameraCaptureSession? = null
+    private var activeSurfaceTexture: SurfaceTexture? = null
+    private var previewSurface: Surface? = null
+    private var imageReader: ImageReader? = null
+    private var rawImageReader: ImageReader? = null
+    private var sessionIncludesRaw: Boolean = false
+
+    // Camera capabilities
+    var cameraCharacteristics: CameraCharacteristics? = null
+        private set
+    var supportsManualControl: Boolean = false
+        private set
+    var supportsRaw: Boolean = false
+        private set
+    var supportsLensShadingMap: Boolean = false
+        private set
+    var hardwareLevel: Int = CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_LEGACY
+        private set
+    var minFocusDistance: Float = 0f
+        private set
+    var exposureTimeRange: Range<Long> = Range(100_000L, 100_000_000L)
+        private set
+    var isoRange: Range<Int> = Range(100, 1600)
+        private set
+    var previewSize: Size = Size(1440, 1080)
+        private set
+    var captureSize: Size = Size(4000, 3000)
+        private set
+    var rawSize: Size? = null
+        private set
+    var calibrationInfo: CameraCalibrationInfo = CameraCalibrationInfo()
+        private set
+    var sensorOrientation: Int = 90
+        private set
+    var cameraIntrinsics: CameraIntrinsics = CameraIntrinsics(3400.0, 3400.0, 2000.0, 1500.0)
+        private set
+
+    // Latest repeating preview metadata used to lock AE / AWB / AF before bracketing
+    @Volatile
+    private var latestPreviewResult: TotalCaptureResult? = null
+
+    // Optional listener waiting for lens to settle at a requested focus distance
+    @Volatile
+    private var lensSettledDeferred: CompletableDeferred<Boolean>? = null
+
+    // Active bracket capture state
+    private val isCapturing = AtomicBoolean(false)
+    private var activeFramePaths: MutableList<String>? = null
+    private var activeFrameIndex = AtomicInteger(0)
+    private var activeFrameTarget = 0
+    private var activeProgressCallback: ((current: Int, total: Int) -> Unit)? = null
+    private var activeSingleFrameDeferred: CompletableDeferred<String?>? = null
+    private var activeBurstDeferred: CompletableDeferred<List<String>>? = null
+    private var activeCacheDir: File? = null
+
+    // Thread-safe RAW_SENSOR <-> TotalCaptureResult pairing by SENSOR_TIMESTAMP
+    private val pendingRawResults = ConcurrentHashMap<Long, TotalCaptureResult>()
+    private val pendingRawImages = ConcurrentHashMap<Long, Image>()
+    private val pendingRawFileNames = ConcurrentHashMap<Long, String>()
+    private val queuedRawFileNames = ConcurrentLinkedQueue<String>()
+
+    // Per-frame IMU samples captured during an active burst
+    private val activeImuSamples = java.util.Collections.synchronizedList(mutableListOf<ImuSample?>())
+    private val activeShakeScores = java.util.Collections.synchronizedList(mutableListOf<Float>())
+    @Volatile
+    private var burstStartNanos: Long = 0L
+
+    init {
+        selectRearCameraAndReadCapabilities()
+    }
+
+    private fun startBackgroundThread() {
+        if (backgroundThread?.isAlive == true) return
+        val thread = HandlerThread("CameraBackground").also { it.start() }
+        backgroundThread = thread
+        backgroundHandler = Handler(thread.looper)
+    }
+
+    private fun stopBackgroundThread() {
+        val thread = backgroundThread ?: return
+        thread.quitSafely()
+        try {
+            thread.join(1_000)
+        } catch (e: InterruptedException) {
+            Log.w(TAG, "Interrupted while stopping CameraBackground", e)
+        } finally {
+            backgroundThread = null
+            backgroundHandler = null
+        }
+    }
+
+    private fun selectRearCameraAndReadCapabilities() {
+        try {
+            data class CameraCandidate(
+                val id: String,
+                val chars: CameraCharacteristics,
+                val level: Int,
+                val hasManualSensor: Boolean,
+                val hasRaw: Boolean,
+                val minFocusD: Float
+            )
+
+            val candidates = cameraManager.cameraIdList.mapNotNull { id ->
+                val chars = cameraManager.getCameraCharacteristics(id)
+                val facing = chars.get(CameraCharacteristics.LENS_FACING)
+                if (facing == CameraCharacteristics.LENS_FACING_BACK) {
+                    val level = chars.get(CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL)
+                        ?: CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_LEGACY
+                    val caps = chars.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES)
+                        ?: IntArray(0)
+                    val hasManual = caps.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR)
+                    val hasRaw = caps.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_RAW)
+                    val minFocusD = chars.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f
+                    Log.i(
+                        TAG,
+                        "Rear camera candidate id=$id hwLevel=$level manual=$hasManual raw=$hasRaw minFocusD=$minFocusD"
+                    )
+                    CameraCandidate(id, chars, level, hasManual, hasRaw, minFocusD)
+                } else {
+                    null
+                }
+            }
+
+            // Prefer variable-focus (autofocus, minFocusD > 0) rear camera first, then hardware level,
+            // manual sensor capability, primary camera id "0", and RAW support.
+            val best = candidates.maxWithOrNull(
+                compareBy<CameraCandidate>(
+                    { it.minFocusD > 0f },
+                    {
+                        when (it.level) {
+                            CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_3 -> 4
+                            CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_FULL -> 3
+                            CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_LIMITED -> 2
+                            CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_EXTERNAL -> 1
+                            else -> 0
+                        }
+                    },
+                    { it.hasManualSensor },
+                    { it.id == "0" },
+                    { it.hasRaw }
+                )
+            ) ?: return
+
+            cameraId = best.id
+            val chars = best.chars
+            cameraCharacteristics = chars
+            hardwareLevel = best.level
+
+            val hasManualSensor = best.hasManualSensor
+            val hasRawCapability = best.hasRaw
+
+            supportsManualControl = hasManualSensor && (
+                hardwareLevel == CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_FULL ||
+                    hardwareLevel == CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_3
+                )
+
+            val shadingModes = chars.get(CameraCharacteristics.STATISTICS_INFO_AVAILABLE_LENS_SHADING_MAP_MODES)
+                ?: IntArray(0)
+            supportsLensShadingMap =
+                shadingModes.contains(CameraCharacteristics.STATISTICS_LENS_SHADING_MAP_MODE_ON)
+
+            minFocusDistance = best.minFocusD
+
+            // Fallback: if the selected logical camera still reports 0f (fixed focus), inspect physical sub-cameras.
+            if (minFocusDistance <= 0f) {
+                if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.P) {
+                    val physicalIds = chars.physicalCameraIds
+                    for (physId in physicalIds) {
+                        val physChars = runCatching { cameraManager.getCameraCharacteristics(physId) }.getOrNull()
+                            ?: continue
+                        val physFocusD = physChars.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f
+                        Log.i(TAG, "Physical sub-camera id=$physId minFocusD=$physFocusD")
+                        if (physFocusD > minFocusDistance) {
+                            minFocusDistance = physFocusD
+                        }
+                    }
+                }
+            }
+
+            chars.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)?.let {
+                exposureTimeRange = it
+            }
+            chars.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)?.let {
+                isoRange = it
+            }
+
+            val streamMap = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+            if (streamMap != null) {
+                val yuvSizes = streamMap.getOutputSizes(ImageFormat.YUV_420_888)
+                    ?.toList()
+                    .orEmpty()
+                captureSize = chooseBestCaptureSize(yuvSizes)
+
+                val previewSizes = streamMap.getOutputSizes(SurfaceTexture::class.java)
+                    ?.toList()
+                    .orEmpty()
+                previewSize = chooseBestPreviewSize(previewSizes, captureSize)
+
+                val rawSizes = streamMap.getOutputSizes(ImageFormat.RAW_SENSOR)
+                    ?.toList()
+                    .orEmpty()
+                if (hasRawCapability && rawSizes.isNotEmpty()) {
+                    supportsRaw = true
+                    rawSize = rawSizes.maxByOrNull { it.width.toLong() * it.height.toLong() }
+                }
+            }
+
+            calibrationInfo = CalibrationManager.inspectCharacteristics(chars, supportsLensShadingMap)
+            sensorOrientation = chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
+            cameraIntrinsics = imuTracker.deriveIntrinsics(chars, captureSize)
+
+            Log.i(
+                TAG,
+                "Selected camera=$cameraId hwLevel=$hardwareLevel manual=$supportsManualControl " +
+                    "raw=$supportsRaw rawSize=$rawSize shadingMap=$supportsLensShadingMap " +
+                    "sensorOrient=$sensorOrientation fx=${cameraIntrinsics.fx.toInt()} " +
+                    "minFocusD=$minFocusDistance expRange=$exposureTimeRange isoRange=$isoRange " +
+                    "focusCal=${calibrationInfo.focusDistanceCalibration} imu=${imuTracker.sensorDescription}"
+            )
+        } catch (e: CameraAccessException) {
+            Log.e(TAG, "Failed to inspect camera characteristics", e)
+        }
+    }
+
+    private fun chooseBestCaptureSize(sizes: List<Size>): Size {
+        if (sizes.isEmpty()) return Size(4000, 3000)
+
+        val withinCap = sizes.filter { it.width.toLong() * it.height.toLong() <= MAX_CAPTURE_PIXELS }
+        val pool = withinCap.ifEmpty { sizes }
+
+        val fourByThree = pool.filter { size ->
+            val ratio = size.width.toDouble() / max(1, size.height).toDouble()
+            abs(ratio - (4.0 / 3.0)) < 0.05
+        }
+        return (fourByThree.ifEmpty { pool })
+            .maxByOrNull { it.width.toLong() * it.height.toLong() }
+            ?: Size(4000, 3000)
+    }
+
+    private fun chooseBestPreviewSize(sizes: List<Size>, targetCapture: Size): Size {
+        if (sizes.isEmpty()) return Size(1440, 1080)
+        val targetRatio = targetCapture.width.toDouble() / max(1, targetCapture.height).toDouble()
+
+        val matchingRatio = sizes.filter { size ->
+            val ratio = size.width.toDouble() / max(1, size.height).toDouble()
+            abs(ratio - targetRatio) < 0.08 && size.width <= 1920 && size.height <= 1440
+        }
+        return (matchingRatio.ifEmpty { sizes })
+            .maxByOrNull { it.width.toLong() * it.height.toLong() }
+            ?: sizes.first()
+    }
+
+    @SuppressLint("MissingPermission")
+    fun openCamera(onError: ((String) -> Unit)? = null, onOpened: (() -> Unit)? = null) {
+        val id = cameraId ?: run {
+            onError?.invoke("No rear camera found")
+            return
+        }
+        startBackgroundThread()
+
+        if (cameraDevice != null) {
+            onOpened?.invoke()
+            return
+        }
+
+        try {
+            cameraManager.openCamera(
+                id,
+                object : CameraDevice.StateCallback() {
+                    override fun onOpened(camera: CameraDevice) {
+                        cameraDevice = camera
+                        Log.i(TAG, "Camera opened: ${camera.id}")
+                        onOpened?.invoke()
+                    }
+
+                    override fun onDisconnected(camera: CameraDevice) {
+                        Log.w(TAG, "Camera disconnected: ${camera.id}")
+                        camera.close()
+                        cameraDevice = null
+                        captureSession = null
+                    }
+
+                    override fun onError(camera: CameraDevice, error: Int) {
+                        Log.e(TAG, "Camera error ($error) on ${camera.id}")
+                        camera.close()
+                        cameraDevice = null
+                        captureSession = null
+                        onError?.invoke("CameraDevice error code $error")
+                    }
+                },
+                backgroundHandler
+            )
+        } catch (e: CameraAccessException) {
+            Log.e(TAG, "openCamera failed", e)
+            onError?.invoke(e.message ?: "Camera access failed")
+        } catch (e: SecurityException) {
+            Log.e(TAG, "openCamera missing permission", e)
+            onError?.invoke("Camera permission denied")
+        }
+    }
+
+    fun startPreview(surfaceTexture: SurfaceTexture, enableRawOutput: Boolean = false) {
+        activeSurfaceTexture = surfaceTexture
+        val camera = cameraDevice ?: run {
+            Log.w(TAG, "startPreview called before camera opened")
+            return
+        }
+        startBackgroundThread()
+
+        val attachRaw = enableRawOutput && supportsRaw && rawSize != null
+        try {
+            captureSession?.close()
+            captureSession = null
+            previewSurface?.release()
+            imageReader?.close()
+            clearPendingRawBuffers()
+            rawImageReader?.close()
+            rawImageReader = null
+
+            surfaceTexture.setDefaultBufferSize(previewSize.width, previewSize.height)
+            val previewSurf = Surface(surfaceTexture)
+            previewSurface = previewSurf
+
+            val yuvReader = ImageReader.newInstance(
+                captureSize.width,
+                captureSize.height,
+                ImageFormat.YUV_420_888,
+                IMAGE_READER_MAX_IMAGES
+            ).apply {
+                setOnImageAvailableListener(::handleImageAvailable, backgroundHandler)
+            }
+            imageReader = yuvReader
+
+            val outputSurfaces = mutableListOf(previewSurf, yuvReader.surface)
+
+            if (attachRaw) {
+                val rSize = rawSize!!
+                val rReader = ImageReader.newInstance(
+                    rSize.width,
+                    rSize.height,
+                    ImageFormat.RAW_SENSOR,
+                    RAW_IMAGE_READER_MAX_IMAGES
+                ).apply {
+                    setOnImageAvailableListener(::handleRawImageAvailable, backgroundHandler)
+                }
+                rawImageReader = rReader
+                outputSurfaces.add(rReader.surface)
+            }
+            sessionIncludesRaw = attachRaw
+
+            @Suppress("DEPRECATION")
+            camera.createCaptureSession(
+                outputSurfaces,
+                object : CameraCaptureSession.StateCallback() {
+                    override fun onConfigured(session: CameraCaptureSession) {
+                        if (cameraDevice == null) {
+                            session.close()
+                            return
+                        }
+                        captureSession = session
+                        submitAutoPreviewRequest()
+                        Log.i(
+                            TAG,
+                            "Session configured (preview=$previewSize, yuv=$captureSize, raw=$attachRaw)"
+                        )
+                    }
+
+                    override fun onConfigureFailed(session: CameraCaptureSession) {
+                        Log.e(TAG, "Capture session configuration failed (raw=$attachRaw)")
+                    }
+                },
+                backgroundHandler
+            )
+        } catch (e: CameraAccessException) {
+            Log.e(TAG, "startPreview failed", e)
+        }
+    }
+
+    fun reconfigureRawOutput(enableRawOutput: Boolean) {
+        val wantRaw = enableRawOutput && supportsRaw && rawSize != null
+        if (wantRaw == sessionIncludesRaw && captureSession != null) return
+        val surface = activeSurfaceTexture ?: return
+        if (cameraDevice != null && !isCapturing.get()) {
+            startPreview(surface, wantRaw)
+        }
+    }
+
+    fun closeCamera() {
+        clearPendingRawBuffers()
+        try {
+            captureSession?.close()
+        } catch (e: Exception) {
+            Log.w(TAG, "Error closing capture session", e)
+        } finally {
+            captureSession = null
+        }
+
+        try {
+            cameraDevice?.close()
+        } catch (e: Exception) {
+            Log.w(TAG, "Error closing camera device", e)
+        } finally {
+            cameraDevice = null
+        }
+
+        try {
+            imageReader?.close()
+        } catch (e: Exception) {
+            Log.w(TAG, "Error closing imageReader", e)
+        } finally {
+            imageReader = null
+        }
+
+        try {
+            rawImageReader?.close()
+        } catch (e: Exception) {
+            Log.w(TAG, "Error closing rawImageReader", e)
+        } finally {
+            rawImageReader = null
+            sessionIncludesRaw = false
+        }
+
+        try {
+            previewSurface?.release()
+        } catch (e: Exception) {
+            Log.w(TAG, "Error releasing preview surface", e)
+        } finally {
+            previewSurface = null
+        }
+
+        latestPreviewResult = null
+        lensSettledDeferred?.cancel()
+        lensSettledDeferred = null
+        imuTracker.stop()
+        stopBackgroundThread()
+    }
+
+    /**
+     * Immediately racks the live preview lens to [diopter] (manual focus mode)
+     * so the user can visually confirm Near/Far focus endpoints before capturing.
+     */
+    fun previewFocusDistance(diopter: Float) {
+        if (isCapturing.get() || minFocusDistance <= 0f) return
+        val camera = cameraDevice ?: return
+        val session = captureSession ?: return
+        val surface = previewSurface ?: return
+
+        val clamped = diopter.coerceIn(0f, minFocusDistance)
+        try {
+            val request = camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
+                addTarget(surface)
+                set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
+                set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF)
+                set(CaptureRequest.LENS_FOCUS_DISTANCE, clamped)
+                set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
+                set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO)
+            }.build()
+            session.setRepeatingRequest(request, previewCaptureCallback, backgroundHandler)
+        } catch (e: CameraAccessException) {
+            Log.e(TAG, "previewFocusDistance failed", e)
+        }
+    }
+
+    /**
+     * Triggers one-shot Camera2 tap-to-focus and AE metering at normalized portrait viewfinder
+     * coordinates ([normX], [normY] in 0f..1f).
+     */
+    fun focusAtPoint(normX: Float, normY: Float) {
+        if (isCapturing.get()) return
+        val camera = cameraDevice ?: return
+        val session = captureSession ?: return
+        val surface = previewSurface ?: return
+        val chars = cameraCharacteristics ?: return
+
+        val activeArray = chars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE) ?: return
+        val sensorOrientation = chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
+        val nx = normX.coerceIn(0f, 1f)
+        val ny = normY.coerceIn(0f, 1f)
+
+        val (sensorNormX, sensorNormY) = when (sensorOrientation) {
+            90 -> Pair(ny, 1f - nx)
+            270 -> Pair(1f - ny, nx)
+            180 -> Pair(1f - nx, 1f - ny)
+            else -> Pair(nx, ny)
+        }
+
+        val halfSize = (min(activeArray.width(), activeArray.height()) / 8).coerceAtLeast(50)
+        val centerX = (activeArray.left + sensorNormX * activeArray.width()).roundToInt()
+        val centerY = (activeArray.top + sensorNormY * activeArray.height()).roundToInt()
+        val left = (centerX - halfSize).coerceIn(activeArray.left, activeArray.right - 1)
+        val top = (centerY - halfSize).coerceIn(activeArray.top, activeArray.bottom - 1)
+        val right = (centerX + halfSize).coerceIn(left + 1, activeArray.right)
+        val bottom = (centerY + halfSize).coerceIn(top + 1, activeArray.bottom)
+
+        val region = MeteringRectangle(
+            Rect(left, top, right, bottom),
+            MeteringRectangle.METERING_WEIGHT_MAX - 1
+        )
+        val maxAfRegions = chars.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AF) ?: 0
+        val maxAeRegions = chars.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AE) ?: 0
+
+        try {
+            val triggerBuilder = camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
+                addTarget(surface)
+                set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
+                set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_AUTO)
+                if (maxAfRegions > 0) {
+                    set(CaptureRequest.CONTROL_AF_REGIONS, arrayOf(region))
+                }
+                if (maxAeRegions > 0) {
+                    set(CaptureRequest.CONTROL_AE_REGIONS, arrayOf(region))
+                }
+                set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_START)
+            }
+            session.capture(triggerBuilder.build(), previewCaptureCallback, backgroundHandler)
+
+            val repeatBuilder = camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
+                addTarget(surface)
+                set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
+                set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_AUTO)
+                if (maxAfRegions > 0) {
+                    set(CaptureRequest.CONTROL_AF_REGIONS, arrayOf(region))
+                }
+                if (maxAeRegions > 0) {
+                    set(CaptureRequest.CONTROL_AE_REGIONS, arrayOf(region))
+                }
+                set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_IDLE)
+            }
+            session.setRepeatingRequest(repeatBuilder.build(), previewCaptureCallback, backgroundHandler)
+            Log.d(TAG, "Tap-to-focus triggered at ($nx, $ny) -> sensor rect [$left,$top,$right,$bottom]")
+        } catch (e: CameraAccessException) {
+            Log.e(TAG, "Tap-to-focus failed", e)
+        }
+    }
+
+    private fun submitAutoPreviewRequest() {
+        val camera = cameraDevice ?: return
+        val session = captureSession ?: return
+        val surface = previewSurface ?: return
+        try {
+            val request = camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
+                addTarget(surface)
+                set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
+                set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
+                set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
+                set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO)
+            }.build()
+            session.setRepeatingRequest(request, previewCaptureCallback, backgroundHandler)
+        } catch (e: CameraAccessException) {
+            Log.e(TAG, "Failed to start repeating preview request", e)
+        }
+    }
+
+    private val previewCaptureCallback = object : CameraCaptureSession.CaptureCallback() {
+        override fun onCaptureCompleted(
+            session: CameraCaptureSession,
+            request: CaptureRequest,
+            result: TotalCaptureResult
+        ) {
+            latestPreviewResult = result
+            val deferred = lensSettledDeferred
+            if (deferred != null && !deferred.isCompleted) {
+                val lensState = result.get(CaptureResult.LENS_STATE)
+                if (lensState == CaptureResult.LENS_STATE_STATIONARY) {
+                    deferred.complete(true)
+                }
+            }
+        }
+    }
+
+    private val rawMatchCaptureCallback = object : CameraCaptureSession.CaptureCallback() {
+        override fun onCaptureCompleted(
+            session: CameraCaptureSession,
+            request: CaptureRequest,
+            result: TotalCaptureResult
+        ) {
+            val timestamp = result.get(CaptureResult.SENSOR_TIMESTAMP) ?: return
+            // Record exact IMU sample for this exposure frame when captured in a burst.
+            if (isCapturing.get()) {
+                val nowNanos = SystemClock.elapsedRealtimeNanos()
+                val sampleTs = if (isSensorTimestampRealtime()) timestamp else nowNanos
+                val sample = imuTracker.snapshotAt(sampleTs)
+                val expNs = result.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: DEFAULT_EXPOSURE_NS
+                val peak = imuTracker.peakAngularSpeed(sampleTs - expNs, sampleTs)
+                synchronized(activeImuSamples) {
+                    if (activeImuSamples.size < activeFrameTarget) {
+                        activeImuSamples.add(sample)
+                        activeShakeScores.add(peak)
+                    }
+                }
+            }
+            if (!sessionIncludesRaw) return
+            val queuedName = queuedRawFileNames.poll()
+            if (queuedName != null) {
+                pendingRawFileNames[timestamp] = queuedName
+            }
+            pendingRawResults[timestamp] = result
+            tryFlushMatchedRaw(timestamp)
+        }
+    }
+
+    private fun isSensorTimestampRealtime(): Boolean {
+        val src = cameraCharacteristics?.get(CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE)
+        return src == CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE_REALTIME
+    }
+
+    /**
+     * Captures a focus-bracketed stack stepping LENS_FOCUS_DISTANCE linearly from
+     * [nearDiopter] down to [farDiopter] across [frameCount] frames while AE and AWB are locked.
+     */
+    suspend fun captureFocusBracket(
+        nearDiopter: Float,
+        farDiopter: Float,
+        frameCount: Int,
+        isRawEnabled: Boolean = false,
+        onProgress: (current: Int, total: Int) -> Unit
+    ): BracketCaptureResult = withContext(Dispatchers.Default) {
+        if (!isCapturing.compareAndSet(false, true)) {
+            Log.w(TAG, "Bracket already in progress")
+            return@withContext BracketCaptureResult(emptyList(), null, null)
+        }
+
+        val camera = cameraDevice
+        val session = captureSession
+        val previewSurf = previewSurface
+        val readerSurf = imageReader?.surface
+        if (camera == null || session == null || previewSurf == null || readerSurf == null) {
+            isCapturing.set(false)
+            Log.e(TAG, "Camera session not ready for focus bracketing")
+            return@withContext BracketCaptureResult(emptyList(), null, null)
+        }
+
+        val useRaw = isRawEnabled && supportsRaw && sessionIncludesRaw && rawImageReader?.surface != null
+        val rawSurf = if (useRaw) rawImageReader?.surface else null
+        val sessionTimestamp = GallerySaver.createSessionTimestamp()
+
+        val safeCount = max(2, frameCount)
+        val clampedNear = nearDiopter.coerceIn(0f, minFocusDistance)
+        val clampedFar = farDiopter.coerceIn(0f, minFocusDistance)
+        val locked = readLockedParams()
+        val cacheDir = prepareStackCacheDir()
+        val savedPaths = mutableListOf<String>()
+        val imuSamples = mutableListOf<ImuSample?>()
+        val shakeScores = mutableListOf<Float>()
+        val frameMetas = mutableListOf<FrameSensorMetadata>()
+
+        activeCacheDir = cacheDir
+        activeFramePaths = savedPaths
+        activeFrameIndex.set(0)
+        activeFrameTarget = safeCount
+        activeProgressCallback = onProgress
+        clearPendingRawBuffers()
+        activeImuSamples.clear()
+        activeShakeScores.clear()
+        imuTracker.start()
+
+        if (useRaw) {
+            CalibrationManager.saveCalibrationMetaJson(
+                context = context,
+                info = calibrationInfo,
+                iso = locked.iso,
+                exposureTimeNs = locked.exposureTimeNs
+            )
+        }
+
+        Log.i(
+            TAG,
+            "Starting focus bracket: count=$safeCount near=${clampedNear}D far=${clampedFar}D raw=$useRaw imu=${imuTracker.hasMotionSensors}"
+        )
+
+        var homographies: FloatArray? = null
+        var shakeArr: FloatArray? = null
+        try {
+            for (step in 0 until safeCount) {
+                val t = step.toFloat() / (safeCount - 1).toFloat()
+                val focusDistance = clampedNear + (clampedFar - clampedNear) * t
+
+                val settledDeferred = CompletableDeferred<Boolean>()
+                lensSettledDeferred = settledDeferred
+
+                val focusRequest = camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
+                    addTarget(previewSurf)
+                    applyLockedExposureAndWb(this, locked)
+                    set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF)
+                    set(CaptureRequest.LENS_FOCUS_DISTANCE, focusDistance)
+                }.build()
+
+                session.setRepeatingRequest(focusRequest, previewCaptureCallback, backgroundHandler)
+
+                withTimeoutOrNull(LENS_STATIONARY_TIMEOUT_MS) {
+                    settledDeferred.await()
+                }
+                lensSettledDeferred = null
+
+                val frameDeferred = CompletableDeferred<String?>()
+                activeSingleFrameDeferred = frameDeferred
+
+                if (useRaw) {
+                    val dngName = GallerySaver.buildFocusDngFileName(
+                        sessionTimestamp = sessionTimestamp,
+                        frameIndexOneBased = step + 1,
+                        diopter = focusDistance
+                    )
+                    queuedRawFileNames.add(dngName)
+                }
+
+                val captureStartNs = SystemClock.elapsedRealtimeNanos()
+                val captureRequest = camera.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
+                    addTarget(readerSurf)
+                    if (rawSurf != null) {
+                        addTarget(rawSurf)
+                        if (supportsLensShadingMap) {
+                            set(
+                                CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE,
+                                CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE_ON
+                            )
+                        }
+                    }
+                    applyLockedExposureAndWb(this, locked)
+                    set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF)
+                    set(CaptureRequest.LENS_FOCUS_DISTANCE, focusDistance)
+                }.build()
+
+                session.capture(
+                    captureRequest,
+                    if (useRaw) rawMatchCaptureCallback else null,
+                    backgroundHandler
+                )
+
+                val path = withTimeoutOrNull(SINGLE_CAPTURE_TIMEOUT_MS) {
+                    frameDeferred.await()
+                }
+                val captureEndNs = SystemClock.elapsedRealtimeNanos()
+                activeSingleFrameDeferred = null
+                if (path != null) {
+                    val idx = savedPaths.size
+                    val shake = imuTracker.peakAngularSpeed(captureStartNs, captureEndNs)
+                    savedPaths.add(path)
+                    imuSamples.add(imuTracker.snapshotAt(captureStartNs + locked.exposureTimeNs / 2L))
+                    shakeScores.add(shake)
+                    frameMetas.add(
+                        FrameSensorMetadata(
+                            index = idx,
+                            focusDistanceDiopter = focusDistance,
+                            exposureTimeNs = locked.exposureTimeNs,
+                            iso = locked.iso,
+                            gyroShiftMagnitude = shake,
+                            blackLevel = calibrationInfo.blackLevelPattern,
+                            whiteLevel = calibrationInfo.whiteLevel,
+                            lensShadingAvailable = supportsLensShadingMap
+                        )
+                    )
+                } else {
+                    Log.w(TAG, "Timed out waiting for focus frame ${step + 1}")
+                }
+                onProgress(step + 1, safeCount)
+            }
+
+            if (savedPaths.size >= 2 && imuTracker.hasMotionSensors) {
+                homographies = imuTracker.buildRelativeHomographies(
+                    samples = imuSamples,
+                    intrinsics = cameraIntrinsics,
+                    sensorOrientation = sensorOrientation
+                )
+                shakeArr = shakeScores.toFloatArray()
+            }
+        } catch (e: CameraAccessException) {
+            Log.e(TAG, "Focus bracket failed", e)
+        } finally {
+            imuTracker.stop()
+            lensSettledDeferred = null
+            activeSingleFrameDeferred = null
+            activeProgressCallback = null
+            activeFramePaths = null
+            clearPendingRawBuffers()
+            submitAutoPreviewRequest()
+            isCapturing.set(false)
+        }
+
+        val bundle = SensorFusionBundle(frameMetas, homographies, shakeArr)
+        if (frameMetas.isNotEmpty()) {
+            bundle.writeSensorMetaJson(cacheDir)
+        }
+        BracketCaptureResult(savedPaths, homographies, shakeArr, bundle)
+    }
+
+    /**
+     * Captures an exposure-bracketed burst (Mode 0 = HDR EV steps, Mode 1 = Noise Reduction).
+     */
+    suspend fun captureExposureBracket(
+        evStep: Float,
+        frameCount: Int,
+        mode: Int,
+        isRawEnabled: Boolean = false,
+        onProgress: (current: Int, total: Int) -> Unit
+    ): BracketCaptureResult = withContext(Dispatchers.Default) {
+        if (!isCapturing.compareAndSet(false, true)) {
+            Log.w(TAG, "Bracket already in progress")
+            return@withContext BracketCaptureResult(emptyList(), null, null)
+        }
+
+        val camera = cameraDevice
+        val session = captureSession
+        val readerSurf = imageReader?.surface
+        if (camera == null || session == null || readerSurf == null) {
+            isCapturing.set(false)
+            Log.e(TAG, "Camera session not ready for exposure bracketing")
+            return@withContext BracketCaptureResult(emptyList(), null, null)
+        }
+
+        val useRaw = isRawEnabled && supportsRaw && sessionIncludesRaw && rawImageReader?.surface != null
+        val rawSurf = if (useRaw) rawImageReader?.surface else null
+        val sessionTimestamp = GallerySaver.createSessionTimestamp()
+        val rawPrefix = if (mode == EXPOSURE_MODE_HDR) "STACK_HDR" else "STACK_NR"
+
+        val safeCount = max(2, frameCount)
+        val locked = readLockedParams()
+        val cacheDir = prepareStackCacheDir()
+        val savedPaths = mutableListOf<String>()
+        val burstDeferred = CompletableDeferred<List<String>>()
+
+        activeCacheDir = cacheDir
+        activeFramePaths = savedPaths
+        activeFrameIndex.set(0)
+        activeFrameTarget = safeCount
+        activeProgressCallback = onProgress
+        activeBurstDeferred = burstDeferred
+        clearPendingRawBuffers()
+        activeImuSamples.clear()
+        activeShakeScores.clear()
+        burstStartNanos = SystemClock.elapsedRealtimeNanos()
+        imuTracker.start()
+
+        if (useRaw) {
+            CalibrationManager.saveCalibrationMetaJson(
+                context = context,
+                info = calibrationInfo,
+                iso = locked.iso,
+                exposureTimeNs = locked.exposureTimeNs
+            )
+        }
+
+        val requests = ArrayList<CaptureRequest>(safeCount)
+        val frameMetas = ArrayList<FrameSensorMetadata>(safeCount)
+        val halfSpan = (safeCount - 1) / 2.0
+
+        for (i in 0 until safeCount) {
+            val evOffset = if (mode == EXPOSURE_MODE_HDR) {
+                ((i - halfSpan) * evStep.toDouble()).toFloat()
+            } else {
+                0f
+            }
+
+            val (expNs, isoVal) = if (mode == EXPOSURE_MODE_HDR) {
+                val multiplier = 2.0.pow(evOffset.toDouble())
+                computeExposureAndIso(locked.exposureTimeNs, locked.iso, multiplier)
+            } else {
+                Pair(locked.exposureTimeNs, locked.iso)
+            }
+
+            frameMetas.add(
+                FrameSensorMetadata(
+                    index = i,
+                    focusDistanceDiopter = locked.focusDistance,
+                    exposureTimeNs = expNs,
+                    iso = isoVal,
+                    gyroShiftMagnitude = 0f,
+                    blackLevel = calibrationInfo.blackLevelPattern,
+                    whiteLevel = calibrationInfo.whiteLevel,
+                    lensShadingAvailable = supportsLensShadingMap
+                )
+            )
+
+            if (useRaw) {
+                val dngName = GallerySaver.buildExposureDngFileName(
+                    prefix = rawPrefix,
+                    sessionTimestamp = sessionTimestamp,
+                    frameIndexOneBased = i + 1,
+                    evOffset = evOffset
+                )
+                queuedRawFileNames.add(dngName)
+            }
+
+            val request = camera.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
+                addTarget(readerSurf)
+                if (rawSurf != null) {
+                    addTarget(rawSurf)
+                    if (supportsLensShadingMap) {
+                        set(
+                            CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE,
+                            CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE_ON
+                        )
+                    }
+                }
+                set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
+                set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF)
+                set(CaptureRequest.LENS_FOCUS_DISTANCE, locked.focusDistance)
+                set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
+                set(CaptureRequest.SENSOR_EXPOSURE_TIME, expNs)
+                set(CaptureRequest.SENSOR_SENSITIVITY, isoVal)
+                applyLockedWhiteBalance(this, locked)
+            }.build()
+            requests.add(request)
+        }
+
+        var homographies: FloatArray? = null
+        var shakeArr: FloatArray? = null
+        try {
+            // Always attach rawMatchCaptureCallback so IMU orientation & shake are recorded per frame.
+            session.captureBurst(
+                requests,
+                rawMatchCaptureCallback,
+                backgroundHandler
+            )
+            withTimeoutOrNull(BURST_TIMEOUT_MS) {
+                burstDeferred.await()
+            }
+
+            val imuCopy = synchronized(activeImuSamples) { activeImuSamples.toList() }
+            val shakeCopy = synchronized(activeShakeScores) { activeShakeScores.toList() }
+            if (savedPaths.size >= 2 && imuCopy.size == savedPaths.size && imuTracker.hasMotionSensors) {
+                homographies = imuTracker.buildRelativeHomographies(
+                    samples = imuCopy,
+                    intrinsics = cameraIntrinsics,
+                    sensorOrientation = sensorOrientation
+                )
+                shakeArr = shakeCopy.toFloatArray()
+            }
+        } catch (e: CameraAccessException) {
+            Log.e(TAG, "Exposure bracket failed", e)
+        } finally {
+            imuTracker.stop()
+            activeBurstDeferred = null
+            activeProgressCallback = null
+            activeFramePaths = null
+            clearPendingRawBuffers()
+            submitAutoPreviewRequest()
+            isCapturing.set(false)
+        }
+
+        val enrichedMetas = frameMetas.mapIndexed { idx, meta ->
+            val shake = shakeArr?.getOrNull(idx) ?: 0f
+            meta.copy(gyroShiftMagnitude = shake)
+        }
+        val bundle = SensorFusionBundle(enrichedMetas, homographies, shakeArr)
+        if (enrichedMetas.isNotEmpty()) {
+            bundle.writeSensorMetaJson(cacheDir)
+        }
+        BracketCaptureResult(savedPaths, homographies, shakeArr, bundle)
+    }
+
+    /**
+     * Captures [frameCount] dark frames at the current base ISO and exposure time for calibration.
+     */
+    suspend fun captureDarkFrames(
+        frameCount: Int = 3,
+        onProgress: (current: Int, total: Int) -> Unit
+    ): DarkCaptureBatch? = withContext(Dispatchers.Default) {
+        val locked = readLockedParams()
+        val result = captureExposureBracket(
+            evStep = 0f,
+            frameCount = frameCount,
+            mode = EXPOSURE_MODE_NOISE_REDUCTION,
+            isRawEnabled = false,
+            onProgress = onProgress
+        )
+        if (result.framePaths.isEmpty()) null else DarkCaptureBatch(result.framePaths, locked.iso, locked.exposureTimeNs)
+    }
+
+    private data class LockedCameraParams(
+        val exposureTimeNs: Long,
+        val iso: Int,
+        val focusDistance: Float,
+        val colorCorrectionGains: RggbChannelVector?,
+        val colorCorrectionTransform: ColorSpaceTransform?
+    )
+
+    private fun readLockedParams(): LockedCameraParams {
+        val result = latestPreviewResult
+        val exp = (result?.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: DEFAULT_EXPOSURE_NS)
+            .coerceIn(exposureTimeRange.lower, exposureTimeRange.upper)
+        val iso = (result?.get(CaptureResult.SENSOR_SENSITIVITY) ?: DEFAULT_ISO)
+            .coerceIn(isoRange.lower, isoRange.upper)
+        val focus = (result?.get(CaptureResult.LENS_FOCUS_DISTANCE) ?: 0f)
+            .coerceIn(0f, minFocusDistance)
+        val gains = result?.get(CaptureResult.COLOR_CORRECTION_GAINS)
+        val transform = result?.get(CaptureResult.COLOR_CORRECTION_TRANSFORM)
+        return LockedCameraParams(exp, iso, focus, gains, transform)
+    }
+
+    private fun applyLockedExposureAndWb(
+        builder: CaptureRequest.Builder,
+        locked: LockedCameraParams
+    ) {
+        builder.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
+        builder.set(CaptureRequest.SENSOR_EXPOSURE_TIME, locked.exposureTimeNs)
+        builder.set(CaptureRequest.SENSOR_SENSITIVITY, locked.iso)
+        applyLockedWhiteBalance(builder, locked)
+    }
+
+    private fun applyLockedWhiteBalance(
+        builder: CaptureRequest.Builder,
+        locked: LockedCameraParams
+    ) {
+        builder.set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_OFF)
+        if (locked.colorCorrectionGains != null) {
+            builder.set(
+                CaptureRequest.COLOR_CORRECTION_MODE,
+                CaptureRequest.COLOR_CORRECTION_MODE_TRANSFORM_MATRIX
+            )
+            builder.set(CaptureRequest.COLOR_CORRECTION_GAINS, locked.colorCorrectionGains)
+            if (locked.colorCorrectionTransform != null) {
+                builder.set(CaptureRequest.COLOR_CORRECTION_TRANSFORM, locked.colorCorrectionTransform)
+            }
+        }
+    }
+
+    private fun computeExposureAndIso(
+        baseExposureNs: Long,
+        baseIso: Int,
+        multiplier: Double
+    ): Pair<Long, Int> {
+        val desiredExposure = baseExposureNs.toDouble() * multiplier
+        val clampedExposure = desiredExposure
+            .roundToLong()
+            .coerceIn(exposureTimeRange.lower, exposureTimeRange.upper)
+
+        val leftoverFactor = desiredExposure / max(1.0, clampedExposure.toDouble())
+        val adjustedIso = (baseIso.toDouble() * leftoverFactor)
+            .roundToInt()
+            .coerceIn(isoRange.lower, isoRange.upper)
+
+        return Pair(clampedExposure, adjustedIso)
+    }
+
+    private fun prepareStackCacheDir(): File {
+        val dir = File(context.cacheDir, "stack_tmp")
+        if (dir.exists()) {
+            dir.listFiles()?.forEach { it.delete() }
+        } else {
+            dir.mkdirs()
+        }
+        return dir
+    }
+
+    private fun handleImageAvailable(reader: ImageReader) {
+        val image = reader.acquireNextImage() ?: return
+        var savedPath: String? = null
+        try {
+            val dir = activeCacheDir
+            if (dir != null && isCapturing.get()) {
+                val index = activeFrameIndex.getAndIncrement()
+                val fileName = String.format(Locale.US, "frame_%02d.jpg", index)
+                val outFile = File(dir, fileName)
+                saveYuv420ToJpeg(image, outFile, JPEG_QUALITY)
+                savedPath = outFile.absolutePath
+
+                val burst = activeBurstDeferred
+                val paths = activeFramePaths
+                if (burst != null && paths != null) {
+                    paths.add(savedPath)
+                    val countNow = paths.size
+                    activeProgressCallback?.invoke(countNow, activeFrameTarget)
+                    if (countNow >= activeFrameTarget && !burst.isCompleted) {
+                        burst.complete(paths.toList())
+                    }
+                }
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "Error saving captured YUV_420_888 frame", e)
+        } finally {
+            image.close()
+        }
+
+        val single = activeSingleFrameDeferred
+        if (single != null && !single.isCompleted) {
+            single.complete(savedPath)
+        }
+    }
+
+    private fun handleRawImageAvailable(reader: ImageReader) {
+        val rawImage = reader.acquireNextImage() ?: return
+        val timestamp = rawImage.timestamp
+        pendingRawImages[timestamp] = rawImage
+        tryFlushMatchedRaw(timestamp)
+    }
+
+    private fun tryFlushMatchedRaw(timestamp: Long) {
+        val result = pendingRawResults[timestamp] ?: return
+        val rawImage = pendingRawImages.remove(timestamp) ?: return
+        pendingRawResults.remove(timestamp)
+        val fileName = pendingRawFileNames.remove(timestamp)
+            ?: "STACK_RAW_${GallerySaver.createSessionTimestamp()}_$timestamp.dng"
+
+        try {
+            val chars = cameraCharacteristics
+            if (chars != null) {
+                GallerySaver.saveRawDng(
+                    context = context,
+                    characteristics = chars,
+                    captureResult = result,
+                    rawImage = rawImage,
+                    fileName = fileName
+                )
+            }
+        } finally {
+            // Always close RAW image immediately so maxImages=2 queue never stalls.
+            runCatching { rawImage.close() }
+        }
+    }
+
+    private fun clearPendingRawBuffers() {
+        pendingRawImages.values.forEach { img -> runCatching { img.close() } }
+        pendingRawImages.clear()
+        pendingRawResults.clear()
+        pendingRawFileNames.clear()
+        queuedRawFileNames.clear()
+    }
+
+    private fun saveYuv420ToJpeg(image: Image, outputFile: File, quality: Int) {
+        val nv21 = yuv420888ToNv21(image)
+        val yuvImage = YuvImage(nv21, ImageFormat.NV21, image.width, image.height, null)
+        FileOutputStream(outputFile).use { stream ->
+            yuvImage.compressToJpeg(Rect(0, 0, image.width, image.height), quality, stream)
+        }
+    }
+
+    private fun yuv420888ToNv21(image: Image): ByteArray {
+        val width = image.width
+        val height = image.height
+        val ySize = width * height
+        val uvSize = width * height / 2
+        val nv21 = ByteArray(ySize + uvSize)
+
+        val yPlane = image.planes[0]
+        val uPlane = image.planes[1]
+        val vPlane = image.planes[2]
+
+        val yBuffer = yPlane.buffer
+        val yRowStride = yPlane.rowStride
+        val yPixelStride = yPlane.pixelStride
+
+        var pos = 0
+        if (yPixelStride == 1 && yRowStride == width) {
+            yBuffer.get(nv21, 0, ySize)
+            pos = ySize
+        } else {
+            val rowData = ByteArray(yRowStride)
+            for (row in 0 until height) {
+                yBuffer.position(row * yRowStride)
+                val toRead = min(yRowStride, yBuffer.remaining())
+                yBuffer.get(rowData, 0, toRead)
+                for (col in 0 until width) {
+                    nv21[pos++] = rowData[col * yPixelStride]
+                }
+            }
+        }
+
+        val chromaHeight = height / 2
+        val chromaWidth = width / 2
+        val uBuffer = uPlane.buffer
+        val vBuffer = vPlane.buffer
+        val uRowStride = uPlane.rowStride
+        val vRowStride = vPlane.rowStride
+        val uPixelStride = uPlane.pixelStride
+        val vPixelStride = vPlane.pixelStride
+
+        for (row in 0 until chromaHeight) {
+            val uRowOffset = row * uRowStride
+            val vRowOffset = row * vRowStride
+            for (col in 0 until chromaWidth) {
+                nv21[pos++] = vBuffer.get(vRowOffset + col * vPixelStride)
+                nv21[pos++] = uBuffer.get(uRowOffset + col * uPixelStride)
+            }
+        }
+
+        return nv21
+    }
+}

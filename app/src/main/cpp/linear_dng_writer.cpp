@@ -1,6 +1,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <cmath>
 #include <string>
 #include <vector>
 #include <algorithm>
@@ -32,19 +33,19 @@ inline void patchU32(std::vector<uint8_t>& buf, size_t offset, uint32_t v) {
     buf[offset + 3] = static_cast<uint8_t>((v >> 24) & 0xFF);
 }
 
+inline float srgbToLinear(uint8_t c) {
+    const float v = static_cast<float>(c) / 255.0f;
+    return (v <= 0.04045f)
+        ? (v / 12.92f)
+        : std::pow((v + 0.055f) / 1.055f, 2.4f);
+}
+
 struct IfdEntry {
     uint16_t tag;
     uint16_t type;      // 1=BYTE, 2=ASCII, 3=SHORT, 4=LONG, 5=RATIONAL, 10=SRATIONAL
     uint32_t count;
     uint32_t valueOrOffset;
 };
-
-static void writeIfdEntry(std::vector<uint8_t>& buf, const IfdEntry& e) {
-    writeU16(buf, e.tag);
-    writeU16(buf, e.type);
-    writeU32(buf, e.count);
-    writeU32(buf, e.valueOrOffset);
-}
 
 static bool writeLinearDng16(
     const cv::Mat& bgrImage,
@@ -59,16 +60,16 @@ static bool writeLinearDng16(
 
     const uint32_t width = static_cast<uint32_t>(bgrImage.cols);
     const uint32_t height = static_cast<uint32_t>(bgrImage.rows);
-    const uint32_t pixelBytes = width * height * 3 * 2; // 16-bit RGB
+    const uint32_t pixelBytes = width * height * 3 * 2; // 16-bit interleaved RGB
 
-    // Build header + IFD0 (16 sorted TIFF/DNG 1.4 tags)
+    // Build TIFF/DNG 1.4 little-endian header + IFD0 (20 strictly ascending tags)
     std::vector<uint8_t> header;
-    header.reserve(512);
+    header.reserve(768);
     header.push_back('I'); header.push_back('I'); // Little-endian
     writeU16(header, 42);                         // TIFF magic
     writeU32(header, 8);                          // IFD0 offset
 
-    const uint16_t numTags = 16;
+    const uint16_t numTags = 20;
     writeU16(header, numTags);
     const size_t ifdStart = header.size();
     header.resize(ifdStart + numTags * 12 + 4, 0);
@@ -89,26 +90,39 @@ static bool writeLinearDng16(
     model.push_back('\0');
     uint32_t modelOff = appendData(model.data(), model.size());
 
-    // Identity-like sRGB -> XYZ D65 ColorMatrix1 (SRATIONAL x 9)
+    // BlackLevel = [0, 0, 0] (LONG[3])
+    uint32_t blackLevel[3] = {0, 0, 0};
+    uint32_t blOff = appendData(blackLevel, sizeof(blackLevel));
+
+    // WhiteLevel = [65535, 65535, 65535] (LONG[3])
+    uint32_t whiteLevel[3] = {65535, 65535, 65535};
+    uint32_t wlOff = appendData(whiteLevel, sizeof(whiteLevel));
+
+    // ColorMatrix1: XYZ (D50) -> Linear sRGB (SRATIONAL type 10, signed int32_t pairs!)
+    //  3.1338561, -1.6168667, -0.4906146
+    // -0.9787684,  1.9161415,  0.0334540
+    //  0.0719453, -0.2289914,  1.4052427
+    constexpr int32_t DENOM = 10000000;
     int32_t colorMatrix1[18] = {
-         4124, 10000,  3576, 10000,  1805, 10000,
-         2126, 10000,  7152, 10000,   722, 10000,
-          193, 10000,  1192, 10000,  9505, 10000
+         31338561, DENOM, -16168667, DENOM,  -4906146, DENOM,
+         -9787684, DENOM,  19161415, DENOM,    334540, DENOM,
+           719453, DENOM,  -2289914, DENOM,  14052427, DENOM
     };
     uint32_t cmOff = appendData(colorMatrix1, sizeof(colorMatrix1));
 
-    // AsShotNeutral [1, 1, 1] (RATIONAL x 3)
+    // AsShotNeutral = [1.0, 1.0, 1.0] (RATIONAL type 5)
     uint32_t neutral[6] = {1, 1, 1, 1, 1, 1};
     uint32_t neutralOff = appendData(neutral, sizeof(neutral));
 
-    uint32_t whiteLevel[3] = {65535, 65535, 65535};
-    uint32_t wlOff = appendData(whiteLevel, sizeof(whiteLevel));
+    // BaselineExposure = 0.0 (SRATIONAL type 10)
+    int32_t baselineExp[2] = {0, 1000};
+    uint32_t baseExpOff = appendData(baselineExp, sizeof(baselineExp));
 
     // Align pixel strip start to 4 bytes
     while (header.size() & 3) header.push_back(0);
     const uint32_t stripOffset = static_cast<uint32_t>(header.size());
 
-    // Populate tags strictly in ascending numeric tag order
+    // IFD0 entries strictly sorted in ascending numeric tag ID order
     std::vector<IfdEntry> entries = {
         {254,   4, 1, 0},                    // NewSubfileType (full-res)
         {256,   4, 1, width},                // ImageWidth
@@ -117,15 +131,19 @@ static bool writeLinearDng16(
         {259,   3, 1, 1},                    // Compression (uncompressed)
         {262,   3, 1, 34892},                // PhotometricInterpretation (LinearRaw)
         {273,   4, 1, stripOffset},          // StripOffsets
-        {274,   3, 1, orientationTag},       // Orientation
+        {274,   3, 1, orientationTag},       // Orientation (0->1, 90->6, 180->3, 270->8)
         {277,   3, 1, 3},                    // SamplesPerPixel
         {278,   4, 1, height},               // RowsPerStrip
         {279,   4, 1, pixelBytes},           // StripByteCounts
+        {284,   3, 1, 1},                    // PlanarConfiguration (1 = interleaved RGB)
         {50706, 1, 4, 0x00000401},           // DNGVersion [1,4,0,0]
         {50708, 2, static_cast<uint32_t>(model.size()), modelOff}, // UniqueCameraModel
-        {50717, 4, 3, wlOff},                // WhiteLevel
-        {50721, 10, 9, cmOff},               // ColorMatrix1
-        {50728, 5, 3, neutralOff},           // AsShotNeutral
+        {50714, 4, 3, blOff},                // BlackLevel [0,0,0]
+        {50717, 4, 3, wlOff},                // WhiteLevel [65535,65535,65535]
+        {50721, 10, 9, cmOff},               // ColorMatrix1 (SRATIONAL XYZ D50 -> Linear sRGB)
+        {50728, 5, 3, neutralOff},           // AsShotNeutral [1,1,1]
+        {50730, 10, 1, baseExpOff},          // BaselineExposure = 0.0 (SRATIONAL)
+        {50778, 3, 1, 21},                   // CalibrationIlluminant1 = 21 (D65)
     };
 
     for (size_t i = 0; i < entries.size(); ++i) {
@@ -136,6 +154,13 @@ static bool writeLinearDng16(
         header[pos + 3] = static_cast<uint8_t>((entries[i].type >> 8) & 0xFF);
         patchU32(header, pos + 4, entries[i].count);
         patchU32(header, pos + 8, entries[i].valueOrOffset);
+    }
+
+    // Build exact 256-entry sRGB -> 16-bit linear LUT
+    uint16_t lut[256];
+    for (int i = 0; i < 256; ++i) {
+        const float lin = std::clamp(srgbToLinear(static_cast<uint8_t>(i)), 0.0f, 1.0f);
+        lut[i] = static_cast<uint16_t>(std::lround(lin * 65535.0f));
     }
 
     FILE* fp = std::fopen(outputPath.c_str(), "wb");
@@ -149,19 +174,19 @@ static bool writeLinearDng16(
     for (uint32_t y = 0; y < height && ok; ++y) {
         const uint8_t* src = bgrImage.ptr<uint8_t>(static_cast<int>(y));
         for (uint32_t x = 0; x < width; ++x) {
-            // Convert sRGB 8-bit BGR -> approximate linear 16-bit RGB
+            // Convert OpenCV BGR -> interleaved 16-bit Linear RGB
             const uint8_t b = src[x * 3];
             const uint8_t g = src[x * 3 + 1];
             const uint8_t r = src[x * 3 + 2];
-            rowBuf[x * 3]     = static_cast<uint16_t>(std::min(65535, (static_cast<int>(r) * static_cast<int>(r) * 65535) / 65025));
-            rowBuf[x * 3 + 1] = static_cast<uint16_t>(std::min(65535, (static_cast<int>(g) * static_cast<int>(g) * 65535) / 65025));
-            rowBuf[x * 3 + 2] = static_cast<uint16_t>(std::min(65535, (static_cast<int>(b) * static_cast<int>(b) * 65535) / 65025));
+            rowBuf[x * 3]     = lut[r];
+            rowBuf[x * 3 + 1] = lut[g];
+            rowBuf[x * 3 + 2] = lut[b];
         }
         ok = std::fwrite(rowBuf.data(), sizeof(uint16_t), rowBuf.size(), fp) == rowBuf.size();
     }
     std::fclose(fp);
     if (ok) {
-        DNG_LOGI("Wrote 16-bit LinearRaw DNG: %s (%ux%u)", outputPath.c_str(), width, height);
+        DNG_LOGI("Wrote Linear sRGB 16-bit DNG: %s (%ux%u, orient=%u)", outputPath.c_str(), width, height, orientationTag);
     }
     return ok;
 }
@@ -181,13 +206,13 @@ Java_com_arnab_stackcam_NativeStacker_writeLinearDngFromJpeg(
     const char* outPath = env->GetStringUTFChars(outputDngPathJ, nullptr);
     const char* model = cameraModelJ ? env->GetStringUTFChars(cameraModelJ, nullptr) : nullptr;
 
-    cv::Mat img = cv::imread(jpegPath, cv::IMREAD_COLOR);
+    cv::Mat img = cv::imread(jpegPath, cv::IMREAD_COLOR | cv::IMREAD_IGNORE_ORIENTATION);
     uint16_t orientTag = 1;
     switch (((orientationDeg % 360) + 360) % 360) {
-        case 90: orientTag = 6; break;
+        case 90:  orientTag = 6; break; // Portrait rear camera (iQOO 12)
         case 180: orientTag = 3; break;
         case 270: orientTag = 8; break;
-        default: orientTag = 1; break;
+        default:  orientTag = 1; break;
     }
     bool result = writeLinearDng16(img, outPath, model ? model : "StackCam", orientTag);
 

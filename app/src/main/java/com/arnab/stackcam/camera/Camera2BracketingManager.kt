@@ -117,9 +117,9 @@ class Camera2BracketingManager(private val context: Context) {
         const val EXPOSURE_MODE_NOISE_REDUCTION = 1
 
         private const val MAX_CAPTURE_PIXELS = 16_500_000L
-        private const val JPEG_QUALITY = 98
+        private const val JPEG_QUALITY = 92
         private const val IO_BUFFER_BYTES = 1024 * 1024
-        private const val LENS_STATIONARY_TIMEOUT_MS = 450L
+        private const val LENS_STATIONARY_TIMEOUT_MS = 140L
         private const val SINGLE_CAPTURE_TIMEOUT_MS = 5_000L
         private const val BURST_TIMEOUT_MS = 18_000L
         private const val RAW_IO_DRAIN_TIMEOUT_MS = 15_000L
@@ -1646,7 +1646,8 @@ class Camera2BracketingManager(private val context: Context) {
         activeSessionRawDir = if (useRaw) sessionRawDir else null
         activeSavedRawFiles.clear()
         activeYuvFrames.clear()
-        val useDirectYuv = deviceTier.isHighMemDevice
+        // Keep direct YUV in RAM only up to 8 frames (~140 MB on 12 MP) to avoid ART 256 MB heap OOM
+        val useDirectYuv = deviceTier.isHighMemDevice && safeCount <= 8
         captureYuvDirect.set(useDirectYuv)
         activeImuSamples.clear()
         activeShakeScores.clear()
@@ -1721,7 +1722,13 @@ class Camera2BracketingManager(private val context: Context) {
                 }
 
                 val captureStartNs = SystemClock.elapsedRealtimeNanos()
-                val captureRequest = camera.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
+                val captureRequest = runCatching {
+                    camera.createCaptureRequest(
+                        if (supportsManualControl) CameraDevice.TEMPLATE_MANUAL else CameraDevice.TEMPLATE_STILL_CAPTURE
+                    )
+                }.getOrElse {
+                    camera.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE)
+                }.apply {
                     addTarget(readerSurf)
                     if (rawSurf != null) {
                         addTarget(rawSurf)
@@ -1732,6 +1739,9 @@ class Camera2BracketingManager(private val context: Context) {
                             )
                         }
                     }
+                    set(CaptureRequest.CONTROL_CAPTURE_INTENT, CaptureRequest.CONTROL_CAPTURE_INTENT_MANUAL)
+                    set(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_FAST)
+                    set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_FAST)
                     applyLockedExposureAndWb(this, locked)
                     applySensorProfileToRequest(this)
                     applyFlashState(this, isStillCapture = true)
@@ -2271,9 +2281,16 @@ class Camera2BracketingManager(private val context: Context) {
             var savedPath: String? = null
             try {
                 if (directYuv) {
-                    val yuvBuf = YuvFrameBuffer.fromImage(image)
-                    activeYuvFrames.add(yuvBuf)
-                    savedPath = "yuv://$index"
+                    savedPath = try {
+                        val yuvBuf = YuvFrameBuffer.fromImage(image)
+                        activeYuvFrames.add(yuvBuf)
+                        "yuv://$index"
+                    } catch (oom: OutOfMemoryError) {
+                        Log.w(TAG, "Direct YUV OOM on frame $index, falling back to JPEG disk streaming", oom)
+                        captureYuvDirect.set(false)
+                        saveYuv420ToJpeg(image, outFile, JPEG_QUALITY)
+                        outFile.absolutePath
+                    }
                 } else {
                     saveYuv420ToJpeg(image, outFile, JPEG_QUALITY)
                     savedPath = outFile.absolutePath

@@ -63,6 +63,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -89,6 +90,8 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.core.content.FileProvider
 import com.arnab.stackcam.ProcessingState
+import com.arnab.stackcam.ai.AutoSubjectResult
+import com.arnab.stackcam.ai.RefocusAutoSubject
 import com.arnab.stackcam.storage.RawStorageManager
 import com.arnab.stackcam.storage.SessionRecord
 import com.arnab.stackcam.storage.SessionStore
@@ -101,6 +104,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
@@ -154,12 +158,13 @@ fun SessionViewerScreen(
     onExportMergedCopy: (SessionRecord) -> Unit,
     onExportRefocusedCopy: (SessionRecord, Float) -> Unit,
     onExportSelectedRangeJpg: (SessionRecord, Int, Int) -> Unit = { r, s, _ -> onExportRefocusedCopy(r, s.toFloat()) },
-    onExportFocusRackMp4: (SessionRecord) -> Unit,
+    onExportFocusRackMp4: (SessionRecord, Int, Int) -> Unit = { _, _, _ -> },
     onOpenSystemGallery: (Uri?) -> Unit,
     onTransientConsumed: () -> Unit
 ) {
     val c = LocalStackColors.current
     val haptics = LocalStackHaptics.current
+    val scope = rememberCoroutineScope()
     val context = LocalContext.current
     val snackbarHostState = remember { SnackbarHostState() }
     val activeRecord = sessions.getOrNull(selectedIndex.coerceIn(0, max(0, sessions.lastIndex)))
@@ -176,6 +181,9 @@ fun SessionViewerScreen(
     var isPeakingEnabled by remember { mutableStateOf(false) }
     var peakingOverlay by remember { mutableStateOf<ImageBitmap?>(null) }
     var selectiveStackBitmap by remember(activeRecord?.sessionDir?.name) { mutableStateOf<ImageBitmap?>(null) }
+    var isAutoSubjectActive by remember(activeRecord?.sessionDir?.name) { mutableStateOf(false) }
+    var autoSubjectStatus by remember(activeRecord?.sessionDir?.name) { mutableStateOf<String?>(null) }
+    var autoSubjectBox by remember(activeRecord?.sessionDir?.name) { mutableStateOf<android.graphics.RectF?>(null) }
 
     var mergedBitmap by remember(activeRecord?.sessionDir?.name) { mutableStateOf<Bitmap?>(null) }
     var previewRawBitmaps by remember(activeRecord?.sessionDir?.name) { mutableStateOf<List<Bitmap>>(emptyList()) }
@@ -221,6 +229,13 @@ fun SessionViewerScreen(
         if (tapReticle != null) {
             delay(1_100)
             tapReticle = null
+        }
+    }
+
+    LaunchedEffect(autoSubjectBox) {
+        if (autoSubjectBox != null) {
+            delay(1_200)
+            autoSubjectBox = null
         }
     }
 
@@ -666,6 +681,8 @@ fun SessionViewerScreen(
                                         val ny = (((tapOffset.y - cy - panOffset.y) / zoomScale + cy) / size.height).coerceIn(0f, 1f)
                                         val planeIdx = lookupModePlaneIndex(fMap, focusMapW, focusMapH, nx, ny, rec.metadata.frameCount)
                                         haptics.focusLock()
+                                        isAutoSubjectActive = false
+                                        autoSubjectStatus = null
                                         startIdx = planeIdx
                                         endIdx = planeIdx
                                         targetPlanePos = planeIdx.toFloat()
@@ -786,6 +803,26 @@ fun SessionViewerScreen(
                                 )
                             }
                         }
+
+                        // 1.2s fading Auto Subject corner bracket
+                        autoSubjectBox?.let { box ->
+                            Canvas(modifier = Modifier.fillMaxSize()) {
+                                val l = box.left * size.width
+                                val t = box.top * size.height
+                                val r = box.right * size.width
+                                val b = box.bottom * size.height
+                                val seg = min(r - l, b - t).times(0.18f).coerceIn(10.dp.toPx(), 28.dp.toPx())
+                                val sw = 2.4.dp.toPx()
+                                drawLine(c.accent, Offset(l, t), Offset(l + seg, t), sw)
+                                drawLine(c.accent, Offset(l, t), Offset(l, t + seg), sw)
+                                drawLine(c.accent, Offset(r, t), Offset(r - seg, t), sw)
+                                drawLine(c.accent, Offset(r, t), Offset(r, t + seg), sw)
+                                drawLine(c.accent, Offset(l, b), Offset(l + seg, b), sw)
+                                drawLine(c.accent, Offset(l, b), Offset(l, b - seg), sw)
+                                drawLine(c.accent, Offset(r, b), Offset(r - seg, b), sw)
+                                drawLine(c.accent, Offset(r, b), Offset(r, b - seg), sw)
+                            }
+                        }
                     }
 
                     // Tap-to-focus reticle + dark HUD distance pill
@@ -851,15 +888,60 @@ fun SessionViewerScreen(
                         }
                     }
 
-                    // Dual-Thumb Selective Focus Bracketing Bar
+                    // Dual-Thumb Selective Focus Bracketing Bar + Offline Auto Subject
                     AnimatedVisibility(visible = viewerMode != ViewerMode.ALL_IN_FOCUS && canRefocus) {
                         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = autoSubjectStatus ?: "Selective Depth Bracket",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = if (isAutoSubjectActive) c.accent else c.textSecondary
+                                )
+                                TactilePillButton(
+                                    text = "Auto",
+                                    isActive = isAutoSubjectActive,
+                                    height = 26.dp,
+                                    fontSize = 11.sp,
+                                    contentPadding = PaddingValues(horizontal = 10.dp),
+                                    onClick = {
+                                        val merged = mergedBitmap ?: return@TactilePillButton
+                                        val fMap = focusIndexMap ?: return@TactilePillButton
+                                        if (focusMapW <= 0 || focusMapH <= 0) return@TactilePillButton
+                                        scope.launch {
+                                            val res: AutoSubjectResult? = RefocusAutoSubject.detectSubjectBracket(
+                                                allInFocusPreview = merged,
+                                                focusIndexMap = fMap,
+                                                mapW = focusMapW,
+                                                mapH = focusMapH,
+                                                frameCount = activeRecord.metadata.frameCount
+                                            )
+                                            if (res != null) {
+                                                startIdx = res.startIdx
+                                                endIdx = res.endIdx
+                                                targetPlanePos = res.startIdx.toFloat()
+                                                autoSubjectBox = res.subjectBoxNorm
+                                                isAutoSubjectActive = true
+                                                val span = res.endIdx - res.startIdx + 1
+                                                autoSubjectStatus = "Auto: ${res.label} • $span frames"
+                                                haptics.focusLock()
+                                            }
+                                        }
+                                    }
+                                )
+                            }
                             RefocusBracketSlider(
                                 startIdx = startIdx,
                                 endIdx = endIdx,
                                 frameCount = activeRecord.metadata.frameCount,
                                 diopters = activeRecord.metadata.diopters,
                                 onRangeChange = { s, e ->
+                                    isAutoSubjectActive = false
+                                    autoSubjectStatus = null
                                     startIdx = s
                                     endIdx = e
                                     targetPlanePos = s.toFloat()
@@ -876,7 +958,7 @@ fun SessionViewerScreen(
                                     height = 34.dp,
                                     fontSize = 11.sp,
                                     modifier = Modifier.weight(1f),
-                                    onClick = { onExportFocusRackMp4(activeRecord) }
+                                    onClick = { onExportFocusRackMp4(activeRecord, startIdx, endIdx) }
                                 )
                                 TactilePillButton(
                                     text = "Export Focus JPG",

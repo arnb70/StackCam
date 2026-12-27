@@ -140,7 +140,7 @@ class MainActivity : ComponentActivity() {
                         onExportMergedCopy = viewModel::exportMergedCopy,
                         onExportRefocusedCopy = viewModel::exportRefocusedCopy,
                         onExportSelectedRangeJpg = viewModel::exportSelectedRangeJpg,
-                        onExportFocusRackMp4 = viewModel::exportFocusRackMp4,
+                        onExportFocusRackMp4 = { rec, s, e -> viewModel.exportFocusRackMp4(rec, s, e) },
                         onOpenSystemGallery = ::openImageInGallery,
                         onTransientConsumed = viewModel::clearTransientState
                     )

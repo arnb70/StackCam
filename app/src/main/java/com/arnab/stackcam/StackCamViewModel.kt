@@ -461,16 +461,16 @@ class StackCamViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
-    fun exportFocusRackMp4(record: SessionRecord) {
+    fun exportFocusRackMp4(record: SessionRecord, startIdx: Int = 0, endIdx: Int = -1) {
         viewModelScope.launch {
             _uiState.update { it.copy(processingState = ProcessingState.Merging("Encoding focus-rack MP4...")) }
             val uri = withContext(Dispatchers.IO) {
-                FocusRackVideoExporter.exportToMovies(getApplication(), record)
+                FocusRackVideoExporter.exportToMovies(getApplication(), record, startIdx, endIdx)
             }
             _uiState.update {
                 it.copy(
                     processingState = if (uri != null) {
-                        ProcessingState.Info("Saved Focus Rack MP4 to Movies/StackCam")
+                        ProcessingState.Info("Saved Focus Rack MP4 to DCIM/StackCam")
                     } else {
                         ProcessingState.Error("Failed exporting Focus Rack MP4")
                     }

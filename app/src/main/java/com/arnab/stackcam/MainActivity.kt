@@ -68,6 +68,7 @@ class MainActivity : ComponentActivity() {
                         selectedIndex = uiState.selectedSessionIndex,
                         totalSessionsSizeBytes = uiState.totalSessionsSizeBytes,
                         processingState = uiState.processingState,
+                        deviceTier = viewModel.deviceTier,
                         onSelectSession = viewModel::selectSession,
                         onBack = viewModel::closeSessionViewer,
                         onDeleteSession = viewModel::deleteSession,

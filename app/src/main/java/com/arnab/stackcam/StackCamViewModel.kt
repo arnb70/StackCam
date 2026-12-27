@@ -15,6 +15,7 @@ import com.arnab.stackcam.storage.GallerySaver
 import com.arnab.stackcam.storage.SessionMetadata
 import com.arnab.stackcam.storage.SessionRecord
 import com.arnab.stackcam.storage.SessionStore
+import com.arnab.stackcam.util.DeviceTier
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -59,6 +60,7 @@ data class StackUiState(
     val darkFrameSummary: String? = null,
     val useDarkFrameSubtraction: Boolean = false,
     val imuSensorStatus: String = "Unavailable",
+    val deviceTierLabel: String = "",
     val showCalibrationDialog: Boolean = false,
     val lowStorageWarningMessage: String? = null,
     val showSessionViewer: Boolean = false,
@@ -93,7 +95,9 @@ class StackCamViewModel(application: Application) : AndroidViewModel(application
         private const val PURE_HDR_FRAME_COUNT = 3
     }
 
-    private val _uiState = MutableStateFlow(StackUiState())
+    val deviceTier: DeviceTier = DeviceTier.detect(application)
+
+    private val _uiState = MutableStateFlow(StackUiState(deviceTierLabel = deviceTier.summaryLabel))
     val uiState: StateFlow<StackUiState> = _uiState.asStateFlow()
 
     init {
@@ -527,7 +531,8 @@ class StackCamViewModel(application: Application) : AndroidViewModel(application
                             imuHomographies = captureResult.imuHomographies,
                             shakeScores = captureResult.shakeScores,
                             frameWeights = frameWeights,
-                            deghostMaskPath = deghostMaskFile?.absolutePath
+                            deghostMaskPath = deghostMaskFile?.absolutePath,
+                            workerThreads = deviceTier.workerThreads
                         )
                     }
                 } else if (isHybrid &&
@@ -545,7 +550,9 @@ class StackCamViewModel(application: Application) : AndroidViewModel(application
                             frameWeights = frameWeights,
                             deghostMaskPath = deghostMaskFile?.absolutePath,
                             sessionPlanesDir = sessionPlanesDir.absolutePath,
-                            focusMapOutputPath = focusMapFile.absolutePath
+                            focusMapOutputPath = focusMapFile.absolutePath,
+                            workerThreads = deviceTier.workerThreads,
+                            highMemMode = deviceTier.isHighMemDevice
                         )
                     }
                     if (!focusOk || !focusHybridTempFile.exists() || focusHybridTempFile.length() == 0L) {
@@ -572,7 +579,8 @@ class StackCamViewModel(application: Application) : AndroidViewModel(application
                             imuHomographies = captureResult.hybridImuHomographies,
                             shakeScores = captureResult.hybridShakeScores,
                             frameWeights = hybridWeights,
-                            deghostMaskPath = deghostMaskFile?.absolutePath
+                            deghostMaskPath = deghostMaskFile?.absolutePath,
+                            workerThreads = deviceTier.workerThreads
                         )
                     }
                 } else {
@@ -592,7 +600,9 @@ class StackCamViewModel(application: Application) : AndroidViewModel(application
                             frameWeights = frameWeights,
                             deghostMaskPath = deghostMaskFile?.absolutePath,
                             sessionPlanesDir = sessionPlanesDir.absolutePath,
-                            focusMapOutputPath = focusMapFile.absolutePath
+                            focusMapOutputPath = focusMapFile.absolutePath,
+                            workerThreads = deviceTier.workerThreads,
+                            highMemMode = deviceTier.isHighMemDevice
                         )
                     }
                 }

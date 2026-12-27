@@ -40,15 +40,13 @@ object NativeStacker {
     }
 
     /**
-     * Aligns (gyroscope/IMU homography + ORB affine refinement) and focus-stacks [imagePaths]
-     * into [outputPath] using crisp anti-watercolor sharpness weighting.
+     * Aligns (gyroscope/IMU homography + sequential ORB/ECC single-resample affine) and focus-stacks
+     * [imagePaths] into [outputPath] using adaptive flat-region blending and 4–6 level [0,1] pyramids.
      *
-     * @param imuHomographies Optional flat `frameCount * 9` row-major 3x3 homographies from `K*R_rel*K^-1`.
-     * @param shakeScores Optional per-frame gyroscope angular speed in rad/s (penalizes motion-blurred frames).
-     * @param frameWeights Optional per-frame sensor-reliability weights (from ISO + shutter + motion).
-     * @param deghostMaskPath Optional AI subject/moving-region confidence mask PNG path.
-     * @param sessionPlanesDir Optional directory where aligned `plane_00.jpg .. plane_{N-1}.jpg` are saved (q93).
+     * @param sessionPlanesDir Optional directory where aligned `plane_00.jpg .. plane_{N-1}.jpg` (q95) are saved.
      * @param focusMapOutputPath Optional path where 8-bit grayscale best-plane index map `focus_map.png` is saved.
+     * @param workerThreads OpenCV worker thread count (clamped natively to `[2, 6]`).
+     * @param highMemMode On >= 12 GB devices, keeps aligned frames in RAM during merge and writes planes in parallel after `merged.jpg`.
      */
     external fun alignAndFocusStack(
         imagePaths: Array<String>,
@@ -58,7 +56,9 @@ object NativeStacker {
         frameWeights: FloatArray? = null,
         deghostMaskPath: String? = null,
         sessionPlanesDir: String? = null,
-        focusMapOutputPath: String? = null
+        focusMapOutputPath: String? = null,
+        workerThreads: Int = 4,
+        highMemMode: Boolean = false
     ): Boolean
 
     /**
@@ -72,6 +72,7 @@ object NativeStacker {
         imuHomographies: FloatArray? = null,
         shakeScores: FloatArray? = null,
         frameWeights: FloatArray? = null,
-        deghostMaskPath: String? = null
+        deghostMaskPath: String? = null,
+        workerThreads: Int = 4
     ): Boolean
 }

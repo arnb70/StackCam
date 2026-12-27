@@ -405,6 +405,9 @@ private fun CalibrationDialog(
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 CalibrationRow("Focus Distance Cal", info.focusDistanceCalibration)
+                if (uiState.deviceTierLabel.isNotBlank()) {
+                    CalibrationRow("Compute Profile", uiState.deviceTierLabel)
+                }
                 CalibrationRow("IMU Stabilization", uiState.imuSensorStatus)
                 CalibrationRow("Lens Shading Map", if (info.supportsLensShadingMap) "Supported" else "Unavailable")
                 CalibrationRow(

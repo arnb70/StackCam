@@ -484,10 +484,16 @@ Java_com_arnab_stackcam_NativeStacker_alignAndFocusStack(
     jfloatArray frameWeightsArray,
     jstring deghostMaskPathJni,
     jstring sessionPlanesDirJni,
-    jstring focusMapOutputPathJni
+    jstring focusMapOutputPathJni,
+    jint workerThreadsJni,
+    jboolean highMemModeJni
 ) {
     const auto tTotal = Clock::now();
     try {
+        const int workerThreads = std::clamp(static_cast<int>(workerThreadsJni), 2, 6);
+        const bool highMemMode = (highMemModeJni == JNI_TRUE);
+        cv::setNumThreads(workerThreads);
+
         const std::vector<std::string> paths = jstringArrayToVector(env, imagePaths);
         const std::string outPath = jstringToStdString(env, outputPath);
         const std::vector<float> imuH = jfloatArrayToVector(env, imuHomographiesArray);
@@ -496,6 +502,9 @@ Java_com_arnab_stackcam_NativeStacker_alignAndFocusStack(
         const std::string deghostMaskPath = jstringToStdString(env, deghostMaskPathJni);
         const std::string sessionPlanesDir = jstringToStdString(env, sessionPlanesDirJni);
         const std::string focusMapOutputPath = jstringToStdString(env, focusMapOutputPathJni);
+
+        LOGI("[FocusStack] start: paths=%zu threads=%d highMem=%d",
+             paths.size(), workerThreads, highMemMode ? 1 : 0);
 
         if (paths.empty() || outPath.empty()) return JNI_FALSE;
         if (paths.size() == 1) return copyFileBinary(paths[0], outPath) ? JNI_TRUE : JNI_FALSE;
@@ -655,10 +664,12 @@ Java_com_arnab_stackcam_NativeStacker_alignAndFocusStack(
         LOGI("[FocusStack] align (sequential ORB+ECC ref=%zu, borderMargin=%d,%d): %lld ms",
              refIdx, invalidMarginX, invalidMarginY, elapsedMs(tAlign));
 
-        // Optional: dump aligned planes into session directory (JPEG q92, zero memory duplication)
-        if (!sessionPlanesDir.empty()) {
+        // Standard low-RAM mode: dump aligned planes (JPEG q95) sequentially right after alignment
+        // so frames can be freed aggressively during Laplacian pyramid folding.
+        // High-mem mode keeps frames resident in RAM and writes planes in parallel after merged.jpg.
+        if (!highMemMode && !sessionPlanesDir.empty()) {
             const auto tDump = Clock::now();
-            std::vector<int> planeParams = {cv::IMWRITE_JPEG_QUALITY, 92};
+            std::vector<int> planeParams = {cv::IMWRITE_JPEG_QUALITY, 95};
             char nameBuf[64];
             for (size_t i = 0; i < nFrames; ++i) {
                 std::snprintf(nameBuf, sizeof(nameBuf), "/plane_%02zu.jpg", i);
@@ -667,7 +678,7 @@ Java_com_arnab_stackcam_NativeStacker_alignAndFocusStack(
                     LOGE("[FocusStack] Failed saving aligned plane %s", planePath.c_str());
                 }
             }
-            LOGI("[FocusStack] dumped %zu aligned planes to %s in %lld ms",
+            LOGI("[FocusStack] dump (seq q95): %zu aligned planes to %s in %lld ms",
                  nFrames, sessionPlanesDir.c_str(), elapsedMs(tDump));
         }
 
@@ -692,23 +703,21 @@ Java_com_arnab_stackcam_NativeStacker_alignAndFocusStack(
             bestPlaneHalf = cv::Mat(scoreSize, CV_8U, cv::Scalar(static_cast<unsigned char>(bestRefIdx)));
         }
 
+        // Reuse scratch Mats across scoring loop iterations to reduce allocator churn
+        cv::Mat grayScratch, grayHalfScratch, lapScratch, lapAbsScratch;
         for (size_t i = 0; i < nFrames; ++i) {
             const float motionW = hasShake ? computeMotionQualityWeight(shakeScores[i]) : 1.0f;
             const float sensorW = hasFrameWeights ? std::max(0.25f, frameWeights[i]) : 1.0f;
 
-            cv::Mat gray, grayHalf, lap, lapAbs, scoreMap;
-            cv::cvtColor(frames[i], gray, cv::COLOR_BGR2GRAY);
-            cv::resize(gray, grayHalf, scoreSize, 0, 0, cv::INTER_AREA);
-            gray.release();
+            cv::Mat scoreMap;
+            cv::cvtColor(frames[i], grayScratch, cv::COLOR_BGR2GRAY);
+            cv::resize(grayScratch, grayHalfScratch, scoreSize, 0, 0, cv::INTER_AREA);
 
-            cv::GaussianBlur(grayHalf, grayHalf, cv::Size(5, 5), 1.5);
-            cv::Laplacian(grayHalf, lap, CV_32F, 3);
-            grayHalf.release();
+            cv::GaussianBlur(grayHalfScratch, grayHalfScratch, cv::Size(5, 5), 1.5);
+            cv::Laplacian(grayHalfScratch, lapScratch, CV_32F, 3);
 
-            lapAbs = cv::abs(lap);
-            lap.release();
-            cv::GaussianBlur(lapAbs, scoreMap, cv::Size(21, 21), 5.0);
-            lapAbs.release();
+            cv::absdiff(lapScratch, cv::Scalar::all(0.0f), lapAbsScratch);
+            cv::GaussianBlur(lapAbsScratch, scoreMap, cv::Size(21, 21), 5.0);
 
             const float prior = motionW * sensorW;
             if (prior < 0.999f) {
@@ -738,9 +747,14 @@ Java_com_arnab_stackcam_NativeStacker_alignAndFocusStack(
             cv::min(minScore, scoreMap, minScore);
             scoreMaps[i] = std::move(scoreMap);
         }
+        grayScratch.release();
+        grayHalfScratch.release();
+        lapScratch.release();
+        lapAbsScratch.release();
 
-        // Optional: save 8-bit grayscale best-plane index map for instant tap-to-refocus
-        if (!bestPlaneHalf.empty()) {
+        // Standard mode: write focus_map.png now and free immediately.
+        // High-mem mode: hold bestPlaneHalf until merged.jpg finishes saving so merged.jpg returns faster.
+        if (!highMemMode && !bestPlaneHalf.empty()) {
             if (cv::imwrite(focusMapOutputPath, bestPlaneHalf)) {
                 LOGI("[FocusStack] saved focus_map -> %s (%dx%d)",
                      focusMapOutputPath.c_str(), bestPlaneHalf.cols, bestPlaneHalf.rows);
@@ -939,22 +953,22 @@ Java_com_arnab_stackcam_NativeStacker_alignAndFocusStack(
         // 4. Normalize all frames to [0.0f, 1.0f], build safe Laplacian pyramids,
         //    re-normalize maskPyr[lvl] /= (sumAtLevel + 1e-6f) at every level, and blend.
         std::vector<cv::Mat> blendedPyr(static_cast<size_t>(kPyramidLevels));
+        cv::Mat frameFScratch;
+        cv::Mat normMaskLvlScratch;
         for (size_t i = 0; i < nFrames; ++i) {
-            cv::Mat frameF;
-            frames[i].convertTo(frameF, CV_32FC3, 1.0 / 255.0);
-            frames[i].release();
+            frames[i].convertTo(frameFScratch, CV_32FC3, 1.0 / 255.0);
+            if (!highMemMode) {
+                frames[i].release();
+            }
 
-            std::vector<cv::Mat> lapPyr = buildLaplacianPyramidSafe(frameF, kPyramidLevels);
-            frameF.release();
+            std::vector<cv::Mat> lapPyr = buildLaplacianPyramidSafe(frameFScratch, kPyramidLevels);
 
             for (int lvl = 0; lvl < kPyramidLevels; ++lvl) {
-                cv::Mat normMaskLvl;
-                cv::divide(maskPyrs[i][lvl], levelWeightSum[lvl] + 1e-6f, normMaskLvl);
+                cv::divide(maskPyrs[i][lvl], levelWeightSum[lvl] + 1e-6f, normMaskLvlScratch);
                 maskPyrs[i][lvl].release();
 
-                cv::Mat weighted = multiplyMask3C(lapPyr[lvl], normMaskLvl);
+                cv::Mat weighted = multiplyMask3C(lapPyr[lvl], normMaskLvlScratch);
                 lapPyr[lvl].release();
-                normMaskLvl.release();
 
                 if (blendedPyr[lvl].empty()) {
                     blendedPyr[lvl] = std::move(weighted);
@@ -964,9 +978,13 @@ Java_com_arnab_stackcam_NativeStacker_alignAndFocusStack(
             }
             maskPyrs[i].clear();
         }
+        frameFScratch.release();
+        normMaskLvlScratch.release();
         maskPyrs.clear();
         levelWeightSum.clear();
-        frames.clear();
+        if (!highMemMode) {
+            frames.clear();
+        }
 
         // Safe reconstruction from coarsest level up with explicit prev/target Size
         cv::Mat result = reconstructLaplacianPyramidSafe(blendedPyr);
@@ -977,13 +995,46 @@ Java_com_arnab_stackcam_NativeStacker_alignAndFocusStack(
         cv::Mat outputU8;
         result.convertTo(outputU8, CV_8UC3, 255.0);
         result.release();
-        LOGI("[FocusStack] merge (adaptive [0,1] %d-level Laplacian pyramid): %lld ms",
-             kPyramidLevels, elapsedMs(tMerge));
+        LOGI("[FocusStack] merge (adaptive [0,1] %d-level Laplacian pyramid, threads=%d): %lld ms",
+             kPyramidLevels, workerThreads, elapsedMs(tMerge));
 
         const auto tSave = Clock::now();
         const bool saved = saveJpeg96(outPath, outputU8);
-        LOGI("[FocusStack] save=%d in %lld ms | total=%lld ms",
-             saved ? 1 : 0, elapsedMs(tSave), elapsedMs(tTotal));
+        outputU8.release();
+        LOGI("[FocusStack] save(merged.jpg)=%d in %lld ms", saved ? 1 : 0, elapsedMs(tSave));
+
+        // High-mem mode: write aligned preview planes (JPEG q95) in parallel + focus_map.png
+        // right after merged.jpg is flushed so zero race conditions exist on meta.json/sizeBytes.
+        if (highMemMode && !sessionPlanesDir.empty()) {
+            const auto tDump = Clock::now();
+            const std::vector<int> planeParams = {cv::IMWRITE_JPEG_QUALITY, 95};
+            cv::parallel_for_(cv::Range(0, static_cast<int>(nFrames)), [&](const cv::Range& range) {
+                char nameBuf[64];
+                for (int idx = range.start; idx < range.end; ++idx) {
+                    std::snprintf(nameBuf, sizeof(nameBuf), "/plane_%02d.jpg", idx);
+                    const std::string planePath = sessionPlanesDir + nameBuf;
+                    if (!cv::imwrite(planePath, frames[static_cast<size_t>(idx)], planeParams)) {
+                        LOGE("[FocusStack] Failed saving aligned plane %s", planePath.c_str());
+                    }
+                }
+            });
+            LOGI("[FocusStack] dump (parallel q95, threads=%d): %zu planes to %s in %lld ms",
+                 workerThreads, nFrames, sessionPlanesDir.c_str(), elapsedMs(tDump));
+        }
+        frames.clear();
+
+        if (!bestPlaneHalf.empty()) {
+            const auto tMap = Clock::now();
+            if (cv::imwrite(focusMapOutputPath, bestPlaneHalf)) {
+                LOGI("[FocusStack] saved focus_map -> %s (%dx%d) in %lld ms",
+                     focusMapOutputPath.c_str(), bestPlaneHalf.cols, bestPlaneHalf.rows, elapsedMs(tMap));
+            } else {
+                LOGE("[FocusStack] failed saving focus_map -> %s", focusMapOutputPath.c_str());
+            }
+            bestPlaneHalf.release();
+        }
+
+        LOGI("[FocusStack] total=%lld ms", elapsedMs(tTotal));
         return saved ? JNI_TRUE : JNI_FALSE;
     } catch (const cv::Exception& e) {
         LOGE("OpenCV exception in alignAndFocusStack: %s", e.what());
@@ -1005,10 +1056,14 @@ Java_com_arnab_stackcam_NativeStacker_alignAndExposureStack(
     jfloatArray imuHomographiesArray,
     jfloatArray shakeScoresArray,
     jfloatArray frameWeightsArray,
-    jstring deghostMaskPathJni
+    jstring deghostMaskPathJni,
+    jint workerThreadsJni
 ) {
     const auto tTotal = Clock::now();
     try {
+        const int workerThreads = std::clamp(static_cast<int>(workerThreadsJni), 2, 6);
+        cv::setNumThreads(workerThreads);
+
         const std::vector<std::string> paths = jstringArrayToVector(env, imagePaths);
         const std::string outPath = jstringToStdString(env, outputPath);
         const std::string darkPath = jstringToStdString(env, darkFramePath);
@@ -1016,6 +1071,9 @@ Java_com_arnab_stackcam_NativeStacker_alignAndExposureStack(
         const std::vector<float> shakeScores = jfloatArrayToVector(env, shakeScoresArray);
         const std::vector<float> frameWeights = jfloatArrayToVector(env, frameWeightsArray);
         const std::string deghostMaskPath = jstringToStdString(env, deghostMaskPathJni);
+
+        LOGI("[ExposureStack] start: paths=%zu mode=%d threads=%d",
+             paths.size(), static_cast<int>(mode), workerThreads);
 
         if (paths.empty() || outPath.empty()) return JNI_FALSE;
         if (paths.size() == 1) return copyFileBinary(paths[0], outPath) ? JNI_TRUE : JNI_FALSE;

@@ -184,8 +184,9 @@ object GallerySaver {
             dngCreator = DngCreator(characteristics, captureResult).apply {
                 setOrientation(orientation)
             }
-            FileOutputStream(destFile).use { out ->
+            java.io.BufferedOutputStream(FileOutputStream(destFile), 1024 * 1024).use { out ->
                 dngCreator.writeImage(out, rawImage)
+                out.flush()
             }
             Log.i(TAG, "Saved session DNG: ${destFile.absolutePath} (${destFile.length() / 1024} KB)")
             true

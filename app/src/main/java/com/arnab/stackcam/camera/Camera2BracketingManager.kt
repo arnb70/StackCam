@@ -27,15 +27,20 @@ import android.util.Range
 import android.util.Size
 import android.view.Surface
 import com.arnab.stackcam.storage.GallerySaver
+import com.arnab.stackcam.util.DeviceTier
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import java.io.BufferedOutputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.abs
@@ -79,14 +84,32 @@ class Camera2BracketingManager(private val context: Context) {
 
         private const val MAX_CAPTURE_PIXELS = 16_500_000L
         private const val JPEG_QUALITY = 98
-        private const val IMAGE_READER_MAX_IMAGES = 4
-        private const val RAW_IMAGE_READER_MAX_IMAGES = 2
-        private const val LENS_STATIONARY_TIMEOUT_MS = 600L
+        private const val IO_BUFFER_BYTES = 1024 * 1024
+        private const val LENS_STATIONARY_TIMEOUT_MS = 450L
         private const val SINGLE_CAPTURE_TIMEOUT_MS = 5_000L
         private const val BURST_TIMEOUT_MS = 18_000L
+        private const val RAW_IO_DRAIN_TIMEOUT_MS = 15_000L
         private const val DEFAULT_EXPOSURE_NS = 16_666_667L
         private const val DEFAULT_ISO = 100
     }
+
+    val deviceTier: DeviceTier = DeviceTier.detect(context)
+
+    @Volatile
+    private var ioExecutor: ExecutorService? = null
+
+    private fun getIoExecutor(): ExecutorService {
+        val current = ioExecutor
+        if (current != null && !current.isShutdown) return current
+        synchronized(this) {
+            val again = ioExecutor
+            if (again != null && !again.isShutdown) return again
+            val threads = if (deviceTier.isHighMemDevice) 2 else 1
+            return Executors.newFixedThreadPool(threads).also { ioExecutor = it }
+        }
+    }
+
+    private val pendingRawIoWrites = AtomicInteger(0)
 
     private val cameraManager: CameraManager =
         context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
@@ -432,7 +455,7 @@ class Camera2BracketingManager(private val context: Context) {
                 captureSize.width,
                 captureSize.height,
                 ImageFormat.YUV_420_888,
-                IMAGE_READER_MAX_IMAGES
+                deviceTier.yuvMaxImages
             ).apply {
                 setOnImageAvailableListener(::handleImageAvailable, backgroundHandler)
             }
@@ -446,7 +469,7 @@ class Camera2BracketingManager(private val context: Context) {
                     rSize.width,
                     rSize.height,
                     ImageFormat.RAW_SENSOR,
-                    RAW_IMAGE_READER_MAX_IMAGES
+                    deviceTier.rawMaxImages
                 ).apply {
                     setOnImageAvailableListener(::handleRawImageAvailable, backgroundHandler)
                 }
@@ -539,6 +562,8 @@ class Camera2BracketingManager(private val context: Context) {
         lensSettledDeferred?.cancel()
         lensSettledDeferred = null
         imuTracker.stop()
+        ioExecutor?.shutdown()
+        ioExecutor = null
         stopBackgroundThread()
     }
 
@@ -1026,6 +1051,13 @@ class Camera2BracketingManager(private val context: Context) {
         } catch (e: CameraAccessException) {
             Log.e(TAG, "Focus bracket failed", e)
         } finally {
+            // Wait for any async RAW DNG writes to finish flushing before returning paths for meta.json
+            if (useRaw && pendingRawIoWrites.get() > 0) {
+                val deadline = SystemClock.elapsedRealtime() + RAW_IO_DRAIN_TIMEOUT_MS
+                while (pendingRawIoWrites.get() > 0 && SystemClock.elapsedRealtime() < deadline) {
+                    delay(20L)
+                }
+            }
             imuTracker.stop()
             lensSettledDeferred = null
             activeSingleFrameDeferred = null
@@ -1316,36 +1348,50 @@ class Camera2BracketingManager(private val context: Context) {
 
     private fun handleImageAvailable(reader: ImageReader) {
         val image = reader.acquireNextImage() ?: return
-        var savedPath: String? = null
-        try {
-            val dir = activeCacheDir
-            if (dir != null && isCapturing.get()) {
-                val index = activeFrameIndex.getAndIncrement()
-                val fileName = String.format(Locale.US, "frame_%02d.jpg", index)
-                val outFile = File(dir, fileName)
-                saveYuv420ToJpeg(image, outFile, JPEG_QUALITY)
-                savedPath = outFile.absolutePath
+        val dir = activeCacheDir
+        val capturing = isCapturing.get()
+        val singleDeferred = activeSingleFrameDeferred
+        val burstDeferred = activeBurstDeferred
+        val paths = activeFramePaths
+        val progressCb = activeProgressCallback
+        val targetCount = activeFrameTarget
 
-                val burst = activeBurstDeferred
-                val paths = activeFramePaths
-                if (burst != null && paths != null) {
-                    paths.add(savedPath)
-                    val countNow = paths.size
-                    activeProgressCallback?.invoke(countNow, activeFrameTarget)
-                    if (countNow >= activeFrameTarget && !burst.isCompleted) {
-                        burst.complete(paths.toList())
-                    }
-                }
-            }
-        } catch (e: Exception) {
-            Log.e(TAG, "Error saving captured YUV_420_888 frame", e)
-        } finally {
+        if (dir == null || !capturing) {
             image.close()
+            if (singleDeferred != null && !singleDeferred.isCompleted) {
+                singleDeferred.complete(null)
+            }
+            return
         }
 
-        val single = activeSingleFrameDeferred
-        if (single != null && !single.isCompleted) {
-            single.complete(savedPath)
+        val index = activeFrameIndex.getAndIncrement()
+        val outFile = File(dir, String.format(Locale.US, "frame_%02d.jpg", index))
+        getIoExecutor().execute {
+            var savedPath: String? = null
+            try {
+                saveYuv420ToJpeg(image, outFile, JPEG_QUALITY)
+                savedPath = outFile.absolutePath
+                if (burstDeferred != null && paths != null) {
+                    val countNow: Int
+                    val snapshot: List<String>?
+                    synchronized(paths) {
+                        paths.add(savedPath)
+                        countNow = paths.size
+                        snapshot = if (countNow >= targetCount) paths.toList() else null
+                    }
+                    progressCb?.invoke(countNow, targetCount)
+                    if (snapshot != null && !burstDeferred.isCompleted) {
+                        burstDeferred.complete(snapshot)
+                    }
+                }
+            } catch (e: Exception) {
+                Log.e(TAG, "Error saving captured YUV_420_888 frame", e)
+            } finally {
+                runCatching { image.close() }
+            }
+            if (singleDeferred != null && !singleDeferred.isCompleted) {
+                singleDeferred.complete(savedPath)
+            }
         }
     }
 
@@ -1362,11 +1408,18 @@ class Camera2BracketingManager(private val context: Context) {
         pendingRawResults.remove(timestamp)
         val fileName = pendingRawFileNames.remove(timestamp)
             ?: "STACK_RAW_${GallerySaver.createSessionTimestamp()}_$timestamp.dng"
+        val chars = cameraCharacteristics
+        val rawDir = activeSessionRawDir
+        val savedList = activeSavedRawFiles
 
-        try {
-            val chars = cameraCharacteristics
-            if (chars != null) {
-                val rawDir = activeSessionRawDir
+        if (chars == null) {
+            runCatching { rawImage.close() }
+            return
+        }
+
+        pendingRawIoWrites.incrementAndGet()
+        getIoExecutor().execute {
+            try {
                 if (rawDir != null) {
                     val destFile = File(rawDir, fileName)
                     val ok = GallerySaver.saveRawDngToFile(
@@ -1376,7 +1429,7 @@ class Camera2BracketingManager(private val context: Context) {
                         destFile = destFile
                     )
                     if (ok) {
-                        activeSavedRawFiles.add(fileName)
+                        savedList.add(fileName)
                     }
                 } else {
                     GallerySaver.saveRawDng(
@@ -1387,10 +1440,11 @@ class Camera2BracketingManager(private val context: Context) {
                         fileName = fileName
                     )
                 }
+            } finally {
+                // Always close RAW image immediately after writing so queue never stalls.
+                runCatching { rawImage.close() }
+                pendingRawIoWrites.decrementAndGet()
             }
-        } finally {
-            // Always close RAW image immediately so maxImages=2 queue never stalls.
-            runCatching { rawImage.close() }
         }
     }
 
@@ -1406,8 +1460,9 @@ class Camera2BracketingManager(private val context: Context) {
     private fun saveYuv420ToJpeg(image: Image, outputFile: File, quality: Int) {
         val nv21 = yuv420888ToNv21(image)
         val yuvImage = YuvImage(nv21, ImageFormat.NV21, image.width, image.height, null)
-        FileOutputStream(outputFile).use { stream ->
+        BufferedOutputStream(FileOutputStream(outputFile), IO_BUFFER_BYTES).use { stream ->
             yuvImage.compressToJpeg(Rect(0, 0, image.width, image.height), quality, stream)
+            stream.flush()
         }
     }
 

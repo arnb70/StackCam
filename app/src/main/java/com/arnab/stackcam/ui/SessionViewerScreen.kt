@@ -86,21 +86,25 @@ import androidx.core.content.FileProvider
 import com.arnab.stackcam.ProcessingState
 import com.arnab.stackcam.storage.SessionRecord
 import com.arnab.stackcam.storage.SessionStore
+import com.arnab.stackcam.util.DeviceTier
 import com.arnab.stackcam.ui.theme.StackObsidian
 import com.arnab.stackcam.ui.theme.StackSurface
 import com.arnab.stackcam.ui.theme.StackSurfaceVariant
 import com.arnab.stackcam.ui.theme.StackTextPrimary
 import com.arnab.stackcam.ui.theme.StackTextSecondary
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import java.util.Locale
 import kotlin.math.floor
 import kotlin.math.max
 import kotlin.math.min
 
-private const val PREVIEW_MAX_EDGE = 1800
 private const val STRIP_THUMB_EDGE = 200
-private const val PLANE_LRU_MAX_ENTRIES = 4
 
 @Composable
 fun SessionViewerScreen(
@@ -108,6 +112,7 @@ fun SessionViewerScreen(
     selectedIndex: Int,
     totalSessionsSizeBytes: Long,
     processingState: ProcessingState,
+    deviceTier: DeviceTier,
     onSelectSession: (Int) -> Unit,
     onBack: () -> Unit,
     onDeleteSession: (SessionRecord) -> Unit,
@@ -119,6 +124,14 @@ fun SessionViewerScreen(
     val context = LocalContext.current
     val snackbarHostState = remember { SnackbarHostState() }
     val activeRecord = sessions.getOrNull(selectedIndex.coerceIn(0, max(0, sessions.lastIndex)))
+    val previewMaxEdge = deviceTier.viewerPreviewMaxEdge
+    val cacheCapacity = remember(activeRecord?.sessionDir?.name, deviceTier) {
+        if (deviceTier.isHighMemDevice && activeRecord != null) {
+            max(activeRecord.metadata.frameCount, deviceTier.viewerLruMaxEntries)
+        } else {
+            deviceTier.viewerLruMaxEntries
+        }
+    }
 
     var isRefocusMode by remember(activeRecord?.sessionDir?.name) { mutableStateOf(false) }
     var targetPlanePos by remember(activeRecord?.sessionDir?.name) { mutableFloatStateOf(0f) }
@@ -128,8 +141,8 @@ fun SessionViewerScreen(
     var mergedBitmap by remember(activeRecord?.sessionDir?.name) { mutableStateOf<Bitmap?>(null) }
     var focusMapBitmap by remember(activeRecord?.sessionDir?.name) { mutableStateOf<Bitmap?>(null) }
     var cacheTick by remember(activeRecord?.sessionDir?.name) { mutableIntStateOf(0) }
-    val planeLruCache = remember(activeRecord?.sessionDir?.name) {
-        object : LruCache<Int, Bitmap>(PLANE_LRU_MAX_ENTRIES) {
+    val planeLruCache = remember(activeRecord?.sessionDir?.name, cacheCapacity) {
+        object : LruCache<Int, Bitmap>(cacheCapacity) {
             override fun entryRemoved(
                 evicted: Boolean,
                 key: Int,
@@ -181,11 +194,12 @@ fun SessionViewerScreen(
         }
     }
 
-    // Load active session's preview merged image & focus_map.png
-    LaunchedEffect(activeRecord?.sessionDir?.absolutePath) {
+    // Load active session's preview merged image & focus_map.png.
+    // On high-mem devices (>= 12 GB), pre-decode ALL aligned planes in parallel for zero-stutter 60-120 fps scrubbing.
+    LaunchedEffect(activeRecord?.sessionDir?.absolutePath, previewMaxEdge, deviceTier.isHighMemDevice) {
         val rec = activeRecord ?: return@LaunchedEffect
         val loadedMerged = withContext(Dispatchers.IO) {
-            SessionStore.decodeMergedBitmap(rec.mergedFile, rec.metadata.rotationDegrees, PREVIEW_MAX_EDGE)
+            SessionStore.decodeMergedBitmap(rec.mergedFile, rec.metadata.rotationDegrees, previewMaxEdge)
         }
         val loadedMap = withContext(Dispatchers.IO) {
             if (rec.focusMapFile.exists()) {
@@ -199,12 +213,42 @@ fun SessionViewerScreen(
         if (rec.metadata.frameCount > 0) {
             targetPlanePos = (rec.metadata.frameCount / 2).toFloat()
         }
+
+        if (deviceTier.isHighMemDevice && rec.metadata.frameCount >= 2 && rec.planeFile(0).exists()) {
+            val semaphore = Semaphore(deviceTier.workerThreads)
+            val decoded = coroutineScope {
+                (0 until rec.metadata.frameCount).map { idx ->
+                    async(Dispatchers.IO) {
+                        semaphore.withPermit {
+                            if (planeLruCache.get(idx) == null) {
+                                val bmp = SessionStore.decodeOrientedBitmap(
+                                    rec.planeFile(idx),
+                                    rec.metadata.rotationDegrees,
+                                    previewMaxEdge
+                                )
+                                idx to bmp
+                            } else {
+                                idx to null
+                            }
+                        }
+                    }
+                }.awaitAll()
+            }
+            var added = false
+            for ((idx, bmp) in decoded) {
+                if (bmp != null) {
+                    planeLruCache.put(idx, bmp)
+                    added = true
+                }
+            }
+            if (added) cacheTick++
+        }
     }
 
-    // Preload adjacent preview planes (<= 1800px) into bounded LruCache when scrubbing
-    LaunchedEffect(activeRecord?.sessionDir?.absolutePath, isRefocusMode, floor(animatedPlanePos).toInt()) {
+    // Standard-RAM fallback: preload adjacent preview planes (i-1, i, i+1) into bounded LruCache when scrubbing
+    LaunchedEffect(activeRecord?.sessionDir?.absolutePath, isRefocusMode, floor(animatedPlanePos).toInt(), previewMaxEdge) {
         val rec = activeRecord ?: return@LaunchedEffect
-        if (!isRefocusMode || !canRefocus) return@LaunchedEffect
+        if (deviceTier.isHighMemDevice || !isRefocusMode || !canRefocus) return@LaunchedEffect
         val center = floor(animatedPlanePos).toInt().coerceIn(0, rec.metadata.frameCount - 1)
         val needed = listOf(center, center + 1, center - 1, center + 2)
             .filter { it in 0 until rec.metadata.frameCount }
@@ -216,7 +260,7 @@ fun SessionViewerScreen(
                     SessionStore.decodeOrientedBitmap(
                         rec.planeFile(idx),
                         rec.metadata.rotationDegrees,
-                        PREVIEW_MAX_EDGE
+                        previewMaxEdge
                     )
                 }
                 if (bmp != null) {

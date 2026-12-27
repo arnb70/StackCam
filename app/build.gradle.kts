@@ -29,8 +29,8 @@ android {
         applicationId = "com.arnab.stackcam"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = 2
+        versionName = "1.001"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
@@ -64,6 +64,7 @@ android {
     buildFeatures {
         compose = true
         prefab = true
+        buildConfig = true
     }
 
     if (hasSdkNdk) {

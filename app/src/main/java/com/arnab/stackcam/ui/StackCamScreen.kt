@@ -12,17 +12,15 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -57,6 +55,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
@@ -65,7 +64,9 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.arnab.stackcam.BuildConfig
 import com.arnab.stackcam.ProcessingState
 import com.arnab.stackcam.StackUiState
 import com.arnab.stackcam.ui.theme.StackObsidian
@@ -142,8 +143,6 @@ fun StackCamScreen(
                 .fillMaxSize()
                 .background(StackObsidian)
                 .padding(innerPadding)
-                .statusBarsPadding()
-                .navigationBarsPadding()
                 .padding(horizontal = 14.dp, vertical = 10.dp),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
@@ -155,16 +154,30 @@ fun StackCamScreen(
                 onOpenCalibrationDialog = onOpenCalibrationDialog
             )
 
-            Spacer(modifier = Modifier.height(10.dp))
+            Spacer(modifier = Modifier.height(12.dp))
 
-            // Viewfinder area
-            Box(
+            // Viewfinder area bounded strictly inside maxWidth x maxHeight so it never overlaps TopStatusBar
+            BoxWithConstraints(
                 modifier = Modifier
                     .weight(1f)
-                    .fillMaxWidth(),
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(20.dp))
+                    .clipToBounds(),
                 contentAlignment = Alignment.Center
             ) {
+                val targetRatio = 3f / 4f
+                val containerRatio = if (maxHeight > 0.dp) maxWidth / maxHeight else targetRatio
+                val fittedModifier = if (containerRatio > targetRatio) {
+                    Modifier
+                        .height(maxHeight)
+                        .width(maxHeight * targetRatio)
+                } else {
+                    Modifier
+                        .width(maxWidth)
+                        .height(maxWidth / targetRatio)
+                }
                 ViewfinderArea(
+                    modifier = fittedModifier,
                     hasCameraPermission = hasCameraPermission,
                     previewSize = previewSize,
                     processingState = uiState.processingState,
@@ -229,16 +242,32 @@ private fun TopStatusBar(
         horizontalArrangement = Arrangement.SpaceBetween
     ) {
         Column(modifier = Modifier.weight(1f)) {
-            Text(
-                text = "StackCam",
-                style = MaterialTheme.typography.titleLarge,
-                fontWeight = FontWeight.SemiBold,
-                color = StackTextPrimary
-            )
+            Row(
+                verticalAlignment = Alignment.Bottom,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Text(
+                    text = "StackCam",
+                    style = MaterialTheme.typography.titleLarge,
+                    fontWeight = FontWeight.SemiBold,
+                    color = StackTextPrimary,
+                    maxLines = 1,
+                    modifier = Modifier.alignByBaseline()
+                )
+                Text(
+                    text = "v${BuildConfig.VERSION_NAME}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = StackTextSecondary,
+                    maxLines = 1,
+                    modifier = Modifier.alignByBaseline()
+                )
+            }
             Text(
                 text = uiState.statusSummary,
                 style = MaterialTheme.typography.bodySmall,
-                color = StackTextSecondary
+                color = StackTextSecondary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
             )
         }
 
@@ -449,6 +478,7 @@ private fun CalibrationRow(label: String, value: String) {
 
 @Composable
 private fun ViewfinderArea(
+    modifier: Modifier = Modifier,
     hasCameraPermission: Boolean,
     previewSize: Size,
     processingState: ProcessingState,
@@ -467,12 +497,10 @@ private fun ViewfinderArea(
     }
 
     Box(
-        modifier = Modifier
-            .fillMaxWidth()
-            .aspectRatio(3f / 4f)
-            .clip(RoundedCornerShape(22.dp))
+        modifier = modifier
+            .clip(RoundedCornerShape(20.dp))
             .background(StackSurface)
-            .border(1.dp, Color(0xFF282E3A), RoundedCornerShape(22.dp)),
+            .border(1.dp, Color(0xFF282E3A), RoundedCornerShape(20.dp)),
         contentAlignment = Alignment.Center
     ) {
         if (hasCameraPermission) {

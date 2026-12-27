@@ -11,8 +11,8 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectHorizontalDragGestures
-import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
@@ -32,6 +32,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -84,6 +85,13 @@ fun KnurledFocusRangeSlider(
     val farFrac = (1f - (farDiopter.coerceIn(0f, safeMax) / safeMax)).coerceIn(0f, 1f)
     var activeThumb by remember { mutableIntStateOf(0) }
 
+    val currentNear by rememberUpdatedState(nearDiopter)
+    val currentFar by rememberUpdatedState(farDiopter)
+    val currentMax by rememberUpdatedState(safeMax)
+    val currentOnNear by rememberUpdatedState(onNearChange)
+    val currentOnFar by rememberUpdatedState(onFarChange)
+    val currentOnDragState by rememberUpdatedState(onDragStateChange)
+
     Column(
         modifier = modifier
             .fillMaxWidth()
@@ -121,41 +129,59 @@ fun KnurledFocusRangeSlider(
             )
         }
 
-        Spacer(modifier = Modifier.height(6.dp))
+        Spacer(modifier = Modifier.height(2.dp))
 
         Canvas(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(30.dp)
-                .pointerInput(enabled, safeMax, nearFrac, farFrac) {
+                .height(40.dp)
+                .pointerInput(enabled) {
                     if (!enabled) return@pointerInput
-                    detectHorizontalDragGestures(
-                        onDragStart = { offset ->
-                            val pad = 12.dp.toPx()
-                            val usable = (size.width - pad * 2f).coerceAtLeast(1f)
-                            val xFrac = ((offset.x - pad) / usable).coerceIn(0f, 1f)
-                            activeThumb = if (abs(xFrac - nearFrac) <= abs(xFrac - farFrac)) 1 else 2
-                            onDragStateChange(true)
-                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                        },
-                        onDragEnd = {
-                            activeThumb = 0
-                            onDragStateChange(false)
-                        },
-                        onDragCancel = {
-                            activeThumb = 0
-                            onDragStateChange(false)
-                        },
-                        onHorizontalDrag = { change, _ ->
-                            change.consume()
-                            val pad = 12.dp.toPx()
-                            val usable = (size.width - pad * 2f).coerceAtLeast(1f)
-                            val xFrac = ((change.position.x - pad) / usable).coerceIn(0f, 1f)
-                            val diopter = ((1f - xFrac) * safeMax).coerceIn(0f, safeMax)
-                            if (activeThumb == 1) onNearChange(diopter.coerceAtLeast(farDiopter))
-                            else if (activeThumb == 2) onFarChange(diopter.coerceAtMost(nearDiopter))
+                    awaitEachGesture {
+                        val down = awaitFirstDown(requireUnconsumed = false)
+                        down.consume()
+
+                        val pad = 12.dp.toPx()
+                        val usable = (size.width - pad * 2f).coerceAtLeast(1f)
+                        fun xToFrac(x: Float): Float = ((x - pad) / usable).coerceIn(0f, 1f)
+
+                        val downFrac = xToFrac(down.position.x)
+                        val curNearFrac = (1f - (currentNear.coerceIn(0f, currentMax) / currentMax)).coerceIn(0f, 1f)
+                        val curFarFrac = (1f - (currentFar.coerceIn(0f, currentMax) / currentMax)).coerceIn(0f, 1f)
+
+                        val thumb = when {
+                            abs(curNearFrac - curFarFrac) < 0.02f -> if (downFrac <= curNearFrac) 1 else 2
+                            abs(downFrac - curNearFrac) <= abs(downFrac - curFarFrac) -> 1
+                            else -> 2
                         }
-                    )
+                        activeThumb = thumb
+                        currentOnDragState(true)
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+
+                        fun applyX(x: Float) {
+                            val diopter = ((1f - xToFrac(x)) * currentMax).coerceIn(0f, currentMax)
+                            if (thumb == 1) {
+                                currentOnNear(diopter.coerceAtLeast(currentFar))
+                            } else {
+                                currentOnFar(diopter.coerceAtMost(currentNear))
+                            }
+                        }
+
+                        applyX(down.position.x)
+
+                        while (true) {
+                            val event = awaitPointerEvent()
+                            val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                            if (!change.pressed) {
+                                change.consume()
+                                break
+                            }
+                            change.consume()
+                            applyX(change.position.x)
+                        }
+                        activeThumb = 0
+                        currentOnDragState(false)
+                    }
                 }
         ) {
             val pad = 12.dp.toPx()
@@ -189,14 +215,15 @@ fun KnurledFocusRangeSlider(
             )
 
             val thumbR = 11.dp.toPx()
-            listOf(xNear, xFar).forEach { cx ->
-                drawCircle(Color.Black.copy(alpha = 0.45f), thumbR, Offset(cx, cy + 2.dp.toPx()))
-                drawCircle(c.buttonSurface, thumbR, Offset(cx, cy))
+            listOf(Pair(1, xNear), Pair(2, xFar)).forEach { (id, cx) ->
+                val r = if (activeThumb == id) thumbR * 1.08f else thumbR
+                drawCircle(Color.Black.copy(alpha = 0.45f), r, Offset(cx, cy + 2.dp.toPx()))
+                drawCircle(c.buttonSurface, r, Offset(cx, cy))
                 drawCircle(
                     brush = Brush.verticalGradient(
                         listOf(c.textPrimary.copy(alpha = 0.42f), Color.Black.copy(alpha = 0.55f))
                     ),
-                    radius = thumbR - 0.6.dp.toPx(),
+                    radius = r - 0.6.dp.toPx(),
                     center = Offset(cx, cy),
                     style = Stroke(width = 1.2.dp.toPx())
                 )
@@ -207,7 +234,7 @@ fun KnurledFocusRangeSlider(
                         color = c.textSecondary.copy(alpha = 0.65f),
                         start = Offset(cx + dx, cy - gripH),
                         end = Offset(cx + dx, cy + gripH),
-                        strokeWidth = 1.2.dp.toPx(),
+                        strokeWidth = 1.1.dp.toPx(),
                         cap = StrokeCap.Round
                     )
                 }
@@ -231,13 +258,16 @@ fun DottedFramesSlider(
     val maxFrames = 15
     val totalSteps = maxFrames - minFrames
 
+    val currentFrameCount by rememberUpdatedState(frameCount)
+    val currentOnFrameChange by rememberUpdatedState(onFrameCountChange)
+
     Row(
         modifier = modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(14.dp))
             .background(c.surfaceInner)
             .border(1.dp, c.surfaceBorder, RoundedCornerShape(14.dp))
-            .padding(horizontal = 10.dp, vertical = 8.dp),
+            .padding(horizontal = 10.dp, vertical = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp)
     ) {
@@ -253,31 +283,36 @@ fun DottedFramesSlider(
         Canvas(
             modifier = Modifier
                 .weight(1f)
-                .height(24.dp)
+                .height(32.dp)
                 .pointerInput(enabled) {
                     if (!enabled) return@pointerInput
-                    detectTapGestures { offset ->
+                    awaitEachGesture {
+                        val down = awaitFirstDown(requireUnconsumed = false)
+                        down.consume()
+
                         val pad = 10.dp.toPx()
                         val usable = (size.width - pad * 2f).coerceAtLeast(1f)
-                        val idx = (((offset.x - pad) / usable).coerceIn(0f, 1f) * totalSteps).roundToInt()
-                        val next = (minFrames + idx).coerceIn(minFrames, maxFrames)
-                        if (next != frameCount) {
-                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                            onFrameCountChange(next)
+
+                        fun applyX(x: Float) {
+                            val idx = (((x - pad) / usable).coerceIn(0f, 1f) * totalSteps).roundToInt()
+                            val next = (minFrames + idx).coerceIn(minFrames, maxFrames)
+                            if (next != currentFrameCount) {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                currentOnFrameChange(next)
+                            }
                         }
-                    }
-                }
-                .pointerInput(enabled) {
-                    if (!enabled) return@pointerInput
-                    detectHorizontalDragGestures { change, _ ->
-                        change.consume()
-                        val pad = 10.dp.toPx()
-                        val usable = (size.width - pad * 2f).coerceAtLeast(1f)
-                        val idx = (((change.position.x - pad) / usable).coerceIn(0f, 1f) * totalSteps).roundToInt()
-                        val next = (minFrames + idx).coerceIn(minFrames, maxFrames)
-                        if (next != frameCount) {
-                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                            onFrameCountChange(next)
+
+                        applyX(down.position.x)
+
+                        while (true) {
+                            val event = awaitPointerEvent()
+                            val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                            if (!change.pressed) {
+                                change.consume()
+                                break
+                            }
+                            change.consume()
+                            applyX(change.position.x)
                         }
                     }
                 }
@@ -305,7 +340,7 @@ fun DottedFramesSlider(
             for (i in 0..totalSteps) {
                 val dx = pad + (i.toFloat() / totalSteps) * usable
                 drawCircle(
-                    color = if (i <= selectedIdx) c.accent else c.textSecondary.copy(alpha = 0.28f),
+                    color = if (i <= selectedIdx) c.accent else c.textSecondary.copy(alpha = 0.45f),
                     radius = 2.dp.toPx(),
                     center = Offset(dx, cy)
                 )
@@ -325,7 +360,7 @@ fun DottedFramesSlider(
         Text(
             text = "$frameCount",
             color = c.textPrimary,
-            style = TextStyle(fontSize = 14.sp, fontWeight = FontWeight.SemiBold, fontFeatureSettings = "tnum"),
+            style = TextStyle(fontSize = 14.sp, fontWeight = FontWeight.Bold, fontFeatureSettings = "tnum"),
             modifier = Modifier.width(22.dp)
         )
     }

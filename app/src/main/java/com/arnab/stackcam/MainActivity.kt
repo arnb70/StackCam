@@ -78,7 +78,6 @@ class MainActivity : ComponentActivity() {
                         activeSurfaceTexture = null
                         cameraManager.closeCamera()
                     },
-                    onModeSelected = viewModel::setMode,
                     onToggleRaw = { viewModel.toggleRaw(cameraManager) },
                     onToggleAiMerge = viewModel::toggleAiMerge,
                     onOpenCalibrationDialog = { viewModel.setShowCalibrationDialog(true) },
@@ -94,9 +93,8 @@ class MainActivity : ComponentActivity() {
                         cameraManager.previewFocusDistance(diopter)
                     },
                     onFocusFrameCountChange = viewModel::setFocusFrameCount,
+                    onHdrEnabledChange = viewModel::setHdrEnabled,
                     onEvStepChange = viewModel::setEvStep,
-                    onExposureFrameCountChange = viewModel::setExposureFrameCount,
-                    onExposureModeChange = viewModel::setExposureMode,
                     onShutterPressed = { viewModel.triggerCaptureAndStack(cameraManager) },
                     onOpenGalleryItem = ::openImageInGallery,
                     onTapToFocus = { x, y -> cameraManager.focusAtPoint(x, y) },

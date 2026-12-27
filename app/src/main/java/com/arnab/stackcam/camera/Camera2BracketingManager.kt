@@ -55,7 +55,12 @@ data class BracketCaptureResult(
     val framePaths: List<String>,
     val imuHomographies: FloatArray?,
     val shakeScores: FloatArray?,
-    val sensorBundle: SensorFusionBundle = SensorFusionBundle(emptyList())
+    val sensorBundle: SensorFusionBundle = SensorFusionBundle(emptyList()),
+    val underExposedPath: String? = null,
+    val overExposedPath: String? = null,
+    val hybridImuHomographies: FloatArray? = null,
+    val hybridShakeScores: FloatArray? = null,
+    val hybridSensorBundle: SensorFusionBundle? = null
 )
 
 /**
@@ -705,12 +710,18 @@ class Camera2BracketingManager(private val context: Context) {
     /**
      * Captures a focus-bracketed stack stepping LENS_FOCUS_DISTANCE linearly from
      * [nearDiopter] down to [farDiopter] across [frameCount] frames while AE and AWB are locked.
+     *
+     * When [hdrEvStep] is non-null (> 0f), captures 2 additional exposure-bracketed frames
+     * (-hdrEvStep and +hdrEvStep relative to the locked AE exposure) at the middle focus diopter
+     * right after the focus sweep finishes using the same [CameraCaptureSession], returning them
+     * separately in [BracketCaptureResult.underExposedPath] / [BracketCaptureResult.overExposedPath].
      */
     suspend fun captureFocusBracket(
         nearDiopter: Float,
         farDiopter: Float,
         frameCount: Int,
         isRawEnabled: Boolean = false,
+        hdrEvStep: Float? = null,
         onProgress: (current: Int, total: Int) -> Unit
     ): BracketCaptureResult = withContext(Dispatchers.Default) {
         if (!isCapturing.compareAndSet(false, true)) {
@@ -733,8 +744,11 @@ class Camera2BracketingManager(private val context: Context) {
         val sessionTimestamp = GallerySaver.createSessionTimestamp()
 
         val safeCount = max(2, frameCount)
+        val captureExtraHdr = hdrEvStep != null && hdrEvStep > 0f
+        val totalExpected = if (captureExtraHdr) safeCount + 2 else safeCount
         val clampedNear = nearDiopter.coerceIn(0f, minFocusDistance)
         val clampedFar = farDiopter.coerceIn(0f, minFocusDistance)
+        val midDiopter = (clampedNear + clampedFar) / 2f
         val locked = readLockedParams()
         val cacheDir = prepareStackCacheDir()
         val savedPaths = mutableListOf<String>()
@@ -745,7 +759,7 @@ class Camera2BracketingManager(private val context: Context) {
         activeCacheDir = cacheDir
         activeFramePaths = savedPaths
         activeFrameIndex.set(0)
-        activeFrameTarget = safeCount
+        activeFrameTarget = totalExpected
         activeProgressCallback = onProgress
         clearPendingRawBuffers()
         activeImuSamples.clear()
@@ -763,12 +777,19 @@ class Camera2BracketingManager(private val context: Context) {
 
         Log.i(
             TAG,
-            "Starting focus bracket: count=$safeCount near=${clampedNear}D far=${clampedFar}D raw=$useRaw imu=${imuTracker.hasMotionSensors}"
+            "Starting focus bracket: count=$safeCount extraHdr=$captureExtraHdr near=${clampedNear}D " +
+                "far=${clampedFar}D mid=${midDiopter}D raw=$useRaw imu=${imuTracker.hasMotionSensors}"
         )
 
         var homographies: FloatArray? = null
         var shakeArr: FloatArray? = null
+        var underPath: String? = null
+        var overPath: String? = null
+        var hybridHomographies: FloatArray? = null
+        var hybridShakeArr: FloatArray? = null
+        var hybridBundle: SensorFusionBundle? = null
         try {
+            // 1. Focus sweep: N frames with locked AE and AWB
             for (step in 0 until safeCount) {
                 val t = step.toFloat() / (safeCount - 1).toFloat()
                 val focusDistance = clampedNear + (clampedFar - clampedNear) * t
@@ -851,7 +872,7 @@ class Camera2BracketingManager(private val context: Context) {
                 } else {
                     Log.w(TAG, "Timed out waiting for focus frame ${step + 1}")
                 }
-                onProgress(step + 1, safeCount)
+                onProgress(step + 1, totalExpected)
             }
 
             if (savedPaths.size >= 2 && imuTracker.hasMotionSensors) {
@@ -861,6 +882,130 @@ class Camera2BracketingManager(private val context: Context) {
                     sensorOrientation = sensorOrientation
                 )
                 shakeArr = shakeScores.toFloatArray()
+            }
+
+            // 2. Optional N + 2 hybrid frames: -evStep and +evStep at midDiopter in same session
+            if (captureExtraHdr) {
+                val evOffsetAbs = hdrEvStep
+                val settledMid = CompletableDeferred<Boolean>()
+                lensSettledDeferred = settledMid
+
+                val midFocusRequest = camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
+                    addTarget(previewSurf)
+                    applyLockedExposureAndWb(this, locked)
+                    set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF)
+                    set(CaptureRequest.LENS_FOCUS_DISTANCE, midDiopter)
+                }.build()
+                session.setRepeatingRequest(midFocusRequest, previewCaptureCallback, backgroundHandler)
+
+                withTimeoutOrNull(LENS_STATIONARY_TIMEOUT_MS) {
+                    settledMid.await()
+                }
+                lensSettledDeferred = null
+
+                val extraOffsets = listOf(-evOffsetAbs, +evOffsetAbs)
+                val extraPaths = mutableListOf<String?>()
+                val extraImuSamples = mutableListOf<ImuSample?>()
+                val extraShakes = mutableListOf<Float>()
+                val extraMetas = mutableListOf<FrameSensorMetadata>()
+
+                for ((eIdx, evOffset) in extraOffsets.withIndex()) {
+                    val (expNs, isoVal) = computeExposureAndIso(
+                        locked.exposureTimeNs,
+                        locked.iso,
+                        2.0.pow(evOffset.toDouble())
+                    )
+                    if (useRaw) {
+                        val dngName = GallerySaver.buildExposureDngFileName(
+                            prefix = "STACK_HYBRID",
+                            sessionTimestamp = sessionTimestamp,
+                            frameIndexOneBased = safeCount + eIdx + 1,
+                            evOffset = evOffset
+                        )
+                        queuedRawFileNames.add(dngName)
+                    }
+
+                    val frameDeferred = CompletableDeferred<String?>()
+                    activeSingleFrameDeferred = frameDeferred
+
+                    val startNs = SystemClock.elapsedRealtimeNanos()
+                    val hdrRequest = camera.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
+                        addTarget(readerSurf)
+                        if (rawSurf != null) {
+                            addTarget(rawSurf)
+                            if (supportsLensShadingMap) {
+                                set(
+                                    CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE,
+                                    CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE_ON
+                                )
+                            }
+                        }
+                        set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
+                        set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF)
+                        set(CaptureRequest.LENS_FOCUS_DISTANCE, midDiopter)
+                        set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
+                        set(CaptureRequest.SENSOR_EXPOSURE_TIME, expNs)
+                        set(CaptureRequest.SENSOR_SENSITIVITY, isoVal)
+                        applyLockedWhiteBalance(this, locked)
+                    }.build()
+
+                    session.capture(
+                        hdrRequest,
+                        if (useRaw) rawMatchCaptureCallback else null,
+                        backgroundHandler
+                    )
+
+                    val saved = withTimeoutOrNull(SINGLE_CAPTURE_TIMEOUT_MS) {
+                        frameDeferred.await()
+                    }
+                    val endNs = SystemClock.elapsedRealtimeNanos()
+                    activeSingleFrameDeferred = null
+                    val shake = imuTracker.peakAngularSpeed(startNs, endNs)
+                    extraPaths.add(saved)
+                    extraImuSamples.add(imuTracker.snapshotAt(startNs + expNs / 2L))
+                    extraShakes.add(shake)
+                    extraMetas.add(
+                        FrameSensorMetadata(
+                            index = eIdx,
+                            focusDistanceDiopter = midDiopter,
+                            exposureTimeNs = expNs,
+                            iso = isoVal,
+                            gyroShiftMagnitude = shake,
+                            blackLevel = calibrationInfo.blackLevelPattern,
+                            whiteLevel = calibrationInfo.whiteLevel,
+                            lensShadingAvailable = supportsLensShadingMap
+                        )
+                    )
+                    Log.i(TAG, "Hybrid extra EV frame (${evOffset}EV, ${midDiopter}D): exp=${expNs}ns iso=$isoVal saved=${saved != null}")
+                    onProgress(safeCount + eIdx + 1, totalExpected)
+                }
+
+                underPath = extraPaths.getOrNull(0)
+                overPath = extraPaths.getOrNull(1)
+                if (underPath != null && overPath != null && savedPaths.isNotEmpty()) {
+                    val midFocusIdx = savedPaths.size / 2
+                    val midFocusMeta = frameMetas[midFocusIdx]
+                    val midFocusImu = imuSamples.getOrNull(midFocusIdx)
+                    val tripletSamples = listOf(extraImuSamples[0], midFocusImu, extraImuSamples[1])
+                    val tripletShakes = floatArrayOf(extraShakes[0], shakeScores.getOrElse(midFocusIdx) { 0f }, extraShakes[1])
+                    if (imuTracker.hasMotionSensors) {
+                        hybridHomographies = imuTracker.buildRelativeHomographies(
+                            samples = tripletSamples,
+                            intrinsics = cameraIntrinsics,
+                            sensorOrientation = sensorOrientation
+                        )
+                    }
+                    hybridShakeArr = tripletShakes
+                    hybridBundle = SensorFusionBundle(
+                        frames = listOf(
+                            extraMetas[0].copy(index = 0),
+                            midFocusMeta.copy(index = 1),
+                            extraMetas[1].copy(index = 2)
+                        ),
+                        imuHomographies = hybridHomographies,
+                        shakeScores = hybridShakeArr
+                    )
+                }
             }
         } catch (e: CameraAccessException) {
             Log.e(TAG, "Focus bracket failed", e)
@@ -879,7 +1024,17 @@ class Camera2BracketingManager(private val context: Context) {
         if (frameMetas.isNotEmpty()) {
             bundle.writeSensorMetaJson(cacheDir)
         }
-        BracketCaptureResult(savedPaths, homographies, shakeArr, bundle)
+        BracketCaptureResult(
+            framePaths = savedPaths,
+            imuHomographies = homographies,
+            shakeScores = shakeArr,
+            sensorBundle = bundle,
+            underExposedPath = underPath,
+            overExposedPath = overPath,
+            hybridImuHomographies = hybridHomographies,
+            hybridShakeScores = hybridShakeArr,
+            hybridSensorBundle = hybridBundle
+        )
     }
 
     /**

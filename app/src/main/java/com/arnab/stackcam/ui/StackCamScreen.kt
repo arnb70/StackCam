@@ -4,7 +4,6 @@ import android.graphics.SurfaceTexture
 import android.net.Uri
 import android.util.Size
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.animateColorAsState
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -28,8 +27,6 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.CenterFocusStrong
-import androidx.compose.material.icons.rounded.Exposure
 import androidx.compose.material.icons.rounded.NoPhotography
 import androidx.compose.material.icons.rounded.PhotoLibrary
 import androidx.compose.material.icons.rounded.Tune
@@ -69,8 +66,6 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
-import com.arnab.stackcam.NativeStacker
 import com.arnab.stackcam.ProcessingState
 import com.arnab.stackcam.StackUiState
 import com.arnab.stackcam.ui.theme.StackObsidian
@@ -82,11 +77,6 @@ import java.util.Locale
 import kotlin.math.max
 import kotlin.math.roundToInt
 
-enum class StackMode(val label: String) {
-    FOCUS("Focus"),
-    EXPOSURE("Exposure")
-}
-
 @Composable
 fun StackCamScreen(
     uiState: StackUiState,
@@ -95,7 +85,6 @@ fun StackCamScreen(
     onRequestCameraPermission: () -> Unit,
     onSurfaceAvailable: (SurfaceTexture) -> Unit,
     onSurfaceDestroyed: () -> Unit,
-    onModeSelected: (StackMode) -> Unit,
     onToggleRaw: () -> Unit,
     onToggleAiMerge: () -> Unit,
     onOpenCalibrationDialog: () -> Unit,
@@ -105,9 +94,8 @@ fun StackCamScreen(
     onNearDiopterChange: (Float) -> Unit,
     onFarDiopterChange: (Float) -> Unit,
     onFocusFrameCountChange: (Int) -> Unit,
+    onHdrEnabledChange: (Boolean) -> Unit,
     onEvStepChange: (Float) -> Unit,
-    onExposureFrameCountChange: (Int) -> Unit,
-    onExposureModeChange: (Int) -> Unit,
     onShutterPressed: () -> Unit,
     onOpenGalleryItem: (Uri) -> Unit,
     onTapToFocus: (normX: Float, normY: Float) -> Unit,
@@ -159,7 +147,7 @@ fun StackCamScreen(
                 .padding(horizontal = 14.dp, vertical = 10.dp),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
-            // Top bar
+            // Top bar with live unified status summary
             TopStatusBar(
                 uiState = uiState,
                 onToggleRaw = onToggleRaw,
@@ -189,20 +177,19 @@ fun StackCamScreen(
 
             Spacer(modifier = Modifier.height(10.dp))
 
-            // Bottom control drawer above shutter row
-            ControlDrawer(
+            // Unified Stack control drawer
+            UnifiedStackControlDrawer(
                 uiState = uiState,
                 onNearDiopterChange = onNearDiopterChange,
                 onFarDiopterChange = onFarDiopterChange,
                 onFocusFrameCountChange = onFocusFrameCountChange,
-                onEvStepChange = onEvStepChange,
-                onExposureFrameCountChange = onExposureFrameCountChange,
-                onExposureModeChange = onExposureModeChange
+                onHdrEnabledChange = onHdrEnabledChange,
+                onEvStepChange = onEvStepChange
             )
 
             Spacer(modifier = Modifier.height(14.dp))
 
-            // Shutter row: [Thumbnail]  [Shutter]  [Mode Toggle]
+            // Shutter row: [Thumbnail]  [Shutter]  [Spacer for centering]
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -222,11 +209,8 @@ fun StackCamScreen(
                     onClick = onShutterPressed
                 )
 
-                CompactModeToggle(
-                    selectedMode = uiState.mode,
-                    enabled = !uiState.isBusy,
-                    onModeSelected = onModeSelected
-                )
+                // Balances the thumbnail width so the shutter stays centered.
+                Spacer(modifier = Modifier.size(56.dp))
             }
         }
     }
@@ -239,27 +223,6 @@ private fun TopStatusBar(
     onToggleAiMerge: () -> Unit,
     onOpenCalibrationDialog: () -> Unit
 ) {
-    val summary = when (uiState.mode) {
-        StackMode.FOCUS -> String.format(
-            Locale.US,
-            "Focus • %df • %.1f–%.1fD",
-            uiState.focusFrameCount,
-            uiState.nearDiopter,
-            uiState.farDiopter
-        )
-
-        StackMode.EXPOSURE -> if (uiState.exposureMode == NativeStacker.EXPOSURE_MODE_MERTENS) {
-            String.format(
-                Locale.US,
-                "HDR • %df • ±%.1f EV",
-                uiState.exposureFrameCount,
-                uiState.evStep
-            )
-        } else {
-            String.format(Locale.US, "NR • %df", uiState.exposureFrameCount)
-        }
-    }
-
     Row(
         modifier = Modifier.fillMaxWidth(),
         verticalAlignment = Alignment.CenterVertically,
@@ -273,7 +236,7 @@ private fun TopStatusBar(
                 color = StackTextPrimary
             )
             Text(
-                text = summary,
+                text = uiState.statusSummary,
                 style = MaterialTheme.typography.bodySmall,
                 color = StackTextSecondary
             )
@@ -431,7 +394,7 @@ private fun CalibrationDialog(
                                 horizontalArrangement = Arrangement.SpaceBetween
                             ) {
                                 Text(
-                                    text = "Apply on Exposure Stacks",
+                                    text = "Apply when HDR is on",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = StackTextPrimary
                                 )
@@ -611,7 +574,7 @@ private fun ViewfinderArea(
                 )
                 Spacer(modifier = Modifier.height(6.dp))
                 Text(
-                    text = "Grant access so StackCam can capture focus and exposure brackets.",
+                    text = "Grant access so StackCam can capture focus and exposure stacks.",
                     style = MaterialTheme.typography.bodySmall,
                     color = StackTextSecondary,
                     textAlign = TextAlign.Center
@@ -632,16 +595,17 @@ private fun ViewfinderArea(
 }
 
 @Composable
-private fun ControlDrawer(
+private fun UnifiedStackControlDrawer(
     uiState: StackUiState,
     onNearDiopterChange: (Float) -> Unit,
     onFarDiopterChange: (Float) -> Unit,
     onFocusFrameCountChange: (Int) -> Unit,
-    onEvStepChange: (Float) -> Unit,
-    onExposureFrameCountChange: (Int) -> Unit,
-    onExposureModeChange: (Int) -> Unit
+    onHdrEnabledChange: (Boolean) -> Unit,
+    onEvStepChange: (Float) -> Unit
 ) {
     val enabled = !uiState.isBusy
+    val maxDiopter = max(0.1f, uiState.minFocusDistance)
+
     Surface(
         shape = RoundedCornerShape(18.dp),
         color = StackSurface,
@@ -653,107 +617,67 @@ private fun ControlDrawer(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 14.dp, vertical = 10.dp),
-            verticalArrangement = Arrangement.spacedBy(4.dp)
+            verticalArrangement = Arrangement.spacedBy(2.dp)
         ) {
-            if (uiState.mode == StackMode.FOCUS) {
-                val maxDiopter = max(0.1f, uiState.minFocusDistance)
-                LabeledSliderRow(
-                    label = "Near Focus",
-                    valueText = String.format(Locale.US, "%.1f D", uiState.nearDiopter),
-                    value = uiState.nearDiopter.coerceIn(0f, maxDiopter),
-                    valueRange = 0f..maxDiopter,
-                    enabled = enabled && uiState.minFocusDistance > 0f,
-                    onValueChange = onNearDiopterChange
+            LabeledSliderRow(
+                label = "Near Focus",
+                valueText = String.format(Locale.US, "%.1f D", uiState.nearDiopter),
+                value = uiState.nearDiopter.coerceIn(0f, maxDiopter),
+                valueRange = 0f..maxDiopter,
+                enabled = enabled && uiState.minFocusDistance > 0f,
+                onValueChange = onNearDiopterChange
+            )
+            LabeledSliderRow(
+                label = "Far Focus",
+                valueText = String.format(Locale.US, "%.1f D", uiState.farDiopter),
+                value = uiState.farDiopter.coerceIn(0f, maxDiopter),
+                valueRange = 0f..maxDiopter,
+                enabled = enabled && uiState.minFocusDistance > 0f,
+                onValueChange = onFarDiopterChange
+            )
+            LabeledSliderRow(
+                label = "Frames",
+                valueText = "${uiState.focusFrameCount}",
+                value = uiState.focusFrameCount.toFloat(),
+                valueRange = 3f..15f,
+                steps = 11,
+                enabled = enabled,
+                onValueChange = { onFocusFrameCountChange(it.roundToInt()) }
+            )
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text(
+                    text = "HDR",
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.Medium,
+                    color = StackTextPrimary
                 )
-                LabeledSliderRow(
-                    label = "Far Focus",
-                    valueText = String.format(Locale.US, "%.1f D", uiState.farDiopter),
-                    value = uiState.farDiopter.coerceIn(0f, maxDiopter),
-                    valueRange = 0f..maxDiopter,
-                    enabled = enabled && uiState.minFocusDistance > 0f,
-                    onValueChange = onFarDiopterChange
+                Switch(
+                    checked = uiState.isHdrEnabled,
+                    onCheckedChange = onHdrEnabledChange,
+                    enabled = enabled
                 )
+            }
+
+            AnimatedVisibility(visible = uiState.isHdrEnabled) {
                 LabeledSliderRow(
-                    label = "Frames",
-                    valueText = "${uiState.focusFrameCount}",
-                    value = uiState.focusFrameCount.toFloat(),
-                    valueRange = 3f..15f,
-                    steps = 11,
+                    label = "EV Step",
+                    valueText = String.format(Locale.US, "±%.1f EV", uiState.evStep),
+                    value = uiState.evStep,
+                    valueRange = 0.5f..3.0f,
+                    steps = 4,
                     enabled = enabled,
-                    onValueChange = { onFocusFrameCountChange(it.roundToInt()) }
-                )
-            } else {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(50))
-                        .background(StackSurfaceVariant)
-                        .padding(3.dp),
-                    horizontalArrangement = Arrangement.spacedBy(4.dp)
-                ) {
-                    SegmentedOption(
-                        text = "HDR Fusion",
-                        selected = uiState.exposureMode == NativeStacker.EXPOSURE_MODE_MERTENS,
-                        enabled = enabled,
-                        modifier = Modifier.weight(1f),
-                        onClick = { onExposureModeChange(NativeStacker.EXPOSURE_MODE_MERTENS) }
-                    )
-                    SegmentedOption(
-                        text = "Noise Reduction",
-                        selected = uiState.exposureMode == NativeStacker.EXPOSURE_MODE_NOISE_REDUCTION,
-                        enabled = enabled,
-                        modifier = Modifier.weight(1f),
-                        onClick = { onExposureModeChange(NativeStacker.EXPOSURE_MODE_NOISE_REDUCTION) }
-                    )
-                }
-
-                AnimatedVisibility(visible = uiState.exposureMode == NativeStacker.EXPOSURE_MODE_MERTENS) {
-                    LabeledSliderRow(
-                        label = "EV Step",
-                        valueText = String.format(Locale.US, "±%.1f EV", uiState.evStep),
-                        value = uiState.evStep,
-                        valueRange = 0.5f..3.0f,
-                        steps = 4,
-                        enabled = enabled,
-                        onValueChange = { raw ->
-                            val snapped = (raw * 2f).roundToInt() / 2f
-                            onEvStepChange(snapped)
-                        }
-                    )
-                }
-
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(top = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Text(
-                        text = "Frames",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = StackTextSecondary
-                    )
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        listOf(3, 5).forEach { count ->
-                            val selected = uiState.exposureFrameCount == count
-                            Surface(
-                                shape = RoundedCornerShape(50),
-                                color = if (selected) MaterialTheme.colorScheme.primary else StackSurfaceVariant,
-                                modifier = Modifier.clickable(enabled = enabled) {
-                                    onExposureFrameCountChange(count)
-                                }
-                            ) {
-                                Text(
-                                    text = "$count frames",
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = if (selected) MaterialTheme.colorScheme.onPrimary else StackTextPrimary,
-                                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp)
-                                )
-                            }
-                        }
+                    onValueChange = { raw ->
+                        val snapped = (raw * 2f).roundToInt() / 2f
+                        onEvStepChange(snapped)
                     }
-                }
+                )
             }
         }
     }
@@ -800,40 +724,6 @@ private fun LabeledSliderRow(
             color = StackTextPrimary,
             textAlign = TextAlign.End,
             modifier = Modifier.width(56.dp)
-        )
-    }
-}
-
-@Composable
-private fun SegmentedOption(
-    text: String,
-    selected: Boolean,
-    enabled: Boolean,
-    modifier: Modifier = Modifier,
-    onClick: () -> Unit
-) {
-    val bg by animateColorAsState(
-        targetValue = if (selected) MaterialTheme.colorScheme.primary else Color.Transparent,
-        label = "segBg"
-    )
-    val fg by animateColorAsState(
-        targetValue = if (selected) MaterialTheme.colorScheme.onPrimary else StackTextSecondary,
-        label = "segFg"
-    )
-    Box(
-        modifier = modifier
-            .clip(RoundedCornerShape(50))
-            .background(bg)
-            .clickable(enabled = enabled, onClick = onClick)
-            .padding(vertical = 8.dp),
-        contentAlignment = Alignment.Center
-    ) {
-        Text(
-            text = text,
-            fontSize = 12.sp,
-            fontWeight = FontWeight.Medium,
-            color = fg,
-            maxLines = 1
         )
     }
 }
@@ -901,48 +791,6 @@ private fun ShutterButton(
                     .fillMaxSize()
                     .clip(CircleShape)
                     .background(coreColor)
-            )
-        }
-    }
-}
-
-@Composable
-private fun CompactModeToggle(
-    selectedMode: StackMode,
-    enabled: Boolean,
-    onModeSelected: (StackMode) -> Unit
-) {
-    val nextMode = if (selectedMode == StackMode.FOCUS) StackMode.EXPOSURE else StackMode.FOCUS
-    val icon = if (selectedMode == StackMode.FOCUS) {
-        Icons.Rounded.CenterFocusStrong
-    } else {
-        Icons.Rounded.Exposure
-    }
-
-    Surface(
-        shape = RoundedCornerShape(50),
-        color = StackSurfaceVariant,
-        modifier = Modifier
-            .clip(RoundedCornerShape(50))
-            .clickable(enabled = enabled) { onModeSelected(nextMode) }
-    ) {
-        Row(
-            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Icon(
-                imageVector = icon,
-                contentDescription = selectedMode.label,
-                tint = MaterialTheme.colorScheme.primary,
-                modifier = Modifier.size(16.dp)
-            )
-            Spacer(modifier = Modifier.width(5.dp))
-            Text(
-                text = selectedMode.label,
-                fontSize = 12.sp,
-                fontWeight = FontWeight.Medium,
-                color = StackTextPrimary,
-                maxLines = 1
             )
         }
     }

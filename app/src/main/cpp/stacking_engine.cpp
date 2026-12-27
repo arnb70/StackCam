@@ -518,9 +518,7 @@ Java_com_arnab_stackcam_NativeStacker_alignAndFocusStack(
     jlongArray timingsOutJni,
     jfloat noiseFloorScaleJni,
     jfloat alignRoiMarginJni,
-    jfloat maxScaleDeltaJni,
-    jint targetOutputWidthJni,
-    jint targetOutputHeightJni
+    jfloat maxScaleDeltaJni
 ) {
     const auto tTotal = Clock::now();
     try {
@@ -529,8 +527,6 @@ Java_com_arnab_stackcam_NativeStacker_alignAndFocusStack(
         const float noiseFloorScale = std::clamp(static_cast<float>(noiseFloorScaleJni), 0.4f, 3.0f);
         const double alignRoiMargin = std::clamp(static_cast<double>(alignRoiMarginJni), 0.05, 0.30);
         const double maxScaleDelta = std::clamp(static_cast<double>(maxScaleDeltaJni), 0.04, 0.20);
-        const int targetOutW = static_cast<int>(targetOutputWidthJni);
-        const int targetOutH = static_cast<int>(targetOutputHeightJni);
         cv::setNumThreads(workerThreads);
 
         const std::vector<std::string> paths = jstringArrayToVector(env, imagePaths);
@@ -751,34 +747,6 @@ Java_com_arnab_stackcam_NativeStacker_alignAndFocusStack(
         const long long alignMs = elapsedMs(tAlign);
         LOGI("[FocusStack] align (sequential ORB+ECC ref=%zu, borderMargin=%d,%d, crop=%d): %lld ms",
              refIdx, invalidMarginX, invalidMarginY, useAutoCrop ? 1 : 0, alignMs);
-
-        // Optional high-quality INTER_AREA downsample (e.g. 50MP->24MP 5632x4224, 64MP->32MP 6528x4896)
-        // right before Laplacian pyramid blending while RAW DNGs remain strictly untouched.
-        if (targetOutW > 0 && targetOutH > 0 &&
-            (targetOutW < refSize.width || targetOutH < refSize.height)) {
-            const double sx = static_cast<double>(targetOutW) / static_cast<double>(refSize.width);
-            const double sy = static_cast<double>(targetOutH) / static_cast<double>(refSize.height);
-            const cv::Size dstSize(targetOutW, targetOutH);
-            for (size_t i = 0; i < nFrames; ++i) {
-                cv::Mat down;
-                cv::resize(frames[i], down, dstSize, 0, 0, cv::INTER_AREA);
-                frames[i] = std::move(down);
-            }
-            if (useAutoCrop) {
-                const int cx = std::clamp(static_cast<int>(validCropRect.x * sx), 0, targetOutW - 1);
-                const int cy = std::clamp(static_cast<int>(validCropRect.y * sy), 0, targetOutH - 1);
-                const int cw = std::clamp(static_cast<int>(validCropRect.width * sx), 1, targetOutW - cx);
-                const int ch = std::clamp(static_cast<int>(validCropRect.height * sy), 1, targetOutH - cy);
-                validCropRect = cv::Rect(cx, cy, cw, ch);
-            } else {
-                validCropRect = cv::Rect(0, 0, targetOutW, targetOutH);
-            }
-            invalidMarginX = static_cast<int>(invalidMarginX * sx);
-            invalidMarginY = static_cast<int>(invalidMarginY * sy);
-            LOGI("[FocusStack] INTER_AREA downsample %dx%d -> %dx%d",
-                 refSize.width, refSize.height, targetOutW, targetOutH);
-            refSize = dstSize;
-        }
 
         // Standard low-RAM mode: dump aligned planes (JPEG q95) sequentially right after alignment
         // so frames can be freed aggressively during Laplacian pyramid folding.
@@ -1264,9 +1232,7 @@ Java_com_arnab_stackcam_NativeStacker_alignAndFocusStackYuv(
     jlongArray timingsOutJni,
     jfloat noiseFloorScaleJni,
     jfloat alignRoiMarginJni,
-    jfloat maxScaleDeltaJni,
-    jint targetOutputWidthJni,
-    jint targetOutputHeightJni
+    jfloat maxScaleDeltaJni
 ) {
     const auto tTotal = Clock::now();
     try {
@@ -1275,8 +1241,6 @@ Java_com_arnab_stackcam_NativeStacker_alignAndFocusStackYuv(
         const float noiseFloorScale = std::clamp(static_cast<float>(noiseFloorScaleJni), 0.4f, 3.0f);
         const double alignRoiMargin = std::clamp(static_cast<double>(alignRoiMarginJni), 0.05, 0.30);
         const double maxScaleDelta = std::clamp(static_cast<double>(maxScaleDeltaJni), 0.04, 0.20);
-        const int targetOutW = static_cast<int>(targetOutputWidthJni);
-        const int targetOutH = static_cast<int>(targetOutputHeightJni);
         const int w = static_cast<int>(widthJni);
         const int h = static_cast<int>(heightJni);
         cv::setNumThreads(workerThreads);
@@ -1467,33 +1431,7 @@ Java_com_arnab_stackcam_NativeStacker_alignAndFocusStackYuv(
             }
         }
         const long long alignMs = elapsedMs(tAlign);
-
-        // Optional INTER_AREA downsample for MID tier (e.g. 50MP->24MP, 64MP->32MP)
-        cv::Size blendSize = refSize;
-        if (targetOutW > 0 && targetOutH > 0 && (targetOutW < w || targetOutH < h)) {
-            const double sx = static_cast<double>(targetOutW) / static_cast<double>(w);
-            const double sy = static_cast<double>(targetOutH) / static_cast<double>(h);
-            blendSize = cv::Size(targetOutW, targetOutH);
-            for (size_t i = 0; i < nFrames; ++i) {
-                cv::Mat downBgr, downY;
-                cv::resize(frames[i], downBgr, blendSize, 0, 0, cv::INTER_AREA);
-                cv::resize(yPlanes[i], downY, blendSize, 0, 0, cv::INTER_AREA);
-                frames[i] = std::move(downBgr);
-                yPlanes[i] = std::move(downY);
-            }
-            if (useAutoCrop) {
-                const int cx = std::clamp(static_cast<int>(validCropRect.x * sx), 0, targetOutW - 1);
-                const int cy = std::clamp(static_cast<int>(validCropRect.y * sy), 0, targetOutH - 1);
-                const int cw = std::clamp(static_cast<int>(validCropRect.width * sx), 1, targetOutW - cx);
-                const int ch = std::clamp(static_cast<int>(validCropRect.height * sy), 1, targetOutH - cy);
-                validCropRect = cv::Rect(cx, cy, cw, ch);
-            } else {
-                validCropRect = cv::Rect(0, 0, targetOutW, targetOutH);
-            }
-            invalidMarginX = static_cast<int>(invalidMarginX * sx);
-            invalidMarginY = static_cast<int>(invalidMarginY * sy);
-        }
-        const cv::Size activeRefSize = blendSize;
+        const cv::Size activeRefSize = refSize;
 
         // Dump planes sequentially on Standard RAM before merge
         // Standard low-RAM mode: apply photometric gain matching [0.90, 1.10] before saving planes

@@ -13,11 +13,11 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -25,29 +25,30 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Delete
-import androidx.compose.material.icons.rounded.Download
-import androidx.compose.material.icons.rounded.ExpandLess
-import androidx.compose.material.icons.rounded.ExpandMore
+import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.PhotoLibrary
 import androidx.compose.material.icons.rounded.Share
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.SnackbarHost
@@ -55,6 +56,7 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -69,43 +71,74 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.DialogWindowProvider
 import androidx.core.content.FileProvider
 import com.arnab.stackcam.ProcessingState
 import com.arnab.stackcam.storage.SessionRecord
 import com.arnab.stackcam.storage.SessionStore
+import com.arnab.stackcam.ui.theme.LocalStackColors
+import com.arnab.stackcam.ui.theme.applyOriginOsWindowBlur
+import com.arnab.stackcam.ui.theme.liquidGlass
 import com.arnab.stackcam.util.DeviceTier
-import com.arnab.stackcam.ui.theme.StackObsidian
-import com.arnab.stackcam.ui.theme.StackSurface
-import com.arnab.stackcam.ui.theme.StackSurfaceVariant
-import com.arnab.stackcam.ui.theme.StackTextPrimary
-import com.arnab.stackcam.ui.theme.StackTextSecondary
+import dev.chrisbanes.haze.HazeState
+import dev.chrisbanes.haze.haze
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import java.text.SimpleDateFormat
 import java.util.Locale
 import kotlin.math.floor
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.roundToInt
 
 private const val STRIP_THUMB_EDGE = 200
 
+private enum class ViewerMode(val label: String) {
+    ALL_IN_FOCUS("All-in-Focus"),
+    REFOCUS("Refocus"),
+    COMPARE("Compare")
+}
+
+private fun formatReadableDate(timestamp: String): String {
+    return runCatching {
+        val inFmt = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US)
+        val outFmt = SimpleDateFormat("MMM d • HH:mm", Locale.US)
+        val d = inFmt.parse(timestamp)
+        if (d != null) outFmt.format(d) else timestamp
+    }.getOrDefault(timestamp)
+}
+
+private fun diopterToDistLabel(diopter: Float): String {
+    if (diopter < 0.1f) return "∞"
+    val cm = (100f / diopter).roundToInt()
+    return if (cm >= 100) String.format(Locale.US, "%.2fm", cm / 100f) else "${cm}cm"
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SessionViewerScreen(
     sessions: List<SessionRecord>,
@@ -122,8 +155,10 @@ fun SessionViewerScreen(
     onOpenSystemGallery: (Uri?) -> Unit,
     onTransientConsumed: () -> Unit
 ) {
+    val c = LocalStackColors.current
     val context = LocalContext.current
     val snackbarHostState = remember { SnackbarHostState() }
+    val viewerHazeState = remember { HazeState() }
     val activeRecord = sessions.getOrNull(selectedIndex.coerceIn(0, max(0, sessions.lastIndex)))
     val previewMaxEdge = deviceTier.viewerPreviewMaxEdge
     val cacheCapacity = remember(activeRecord?.sessionDir?.name, deviceTier) {
@@ -134,25 +169,19 @@ fun SessionViewerScreen(
         }
     }
 
-    var isRefocusMode by remember(activeRecord?.sessionDir?.name) { mutableStateOf(false) }
+    var viewerMode by remember(activeRecord?.sessionDir?.name) { mutableStateOf(ViewerMode.ALL_IN_FOCUS) }
     var targetPlanePos by remember(activeRecord?.sessionDir?.name) { mutableFloatStateOf(0f) }
+    var splitRatio by remember(activeRecord?.sessionDir?.name) { mutableFloatStateOf(0.5f) }
     var showDeleteConfirm by remember { mutableStateOf(false) }
-    var showRawInfo by remember(activeRecord?.sessionDir?.name) { mutableStateOf(false) }
+    var showInfoSheet by remember { mutableStateOf(false) }
 
     var mergedBitmap by remember(activeRecord?.sessionDir?.name) { mutableStateOf<Bitmap?>(null) }
     var focusMapBitmap by remember(activeRecord?.sessionDir?.name) { mutableStateOf<Bitmap?>(null) }
     var cacheTick by remember(activeRecord?.sessionDir?.name) { mutableIntStateOf(0) }
     val planeLruCache = remember(activeRecord?.sessionDir?.name, cacheCapacity) {
         object : LruCache<Int, Bitmap>(cacheCapacity) {
-            override fun entryRemoved(
-                evicted: Boolean,
-                key: Int,
-                oldValue: Bitmap,
-                newValue: Bitmap?
-            ) {
-                if (evicted && newValue !== oldValue && !oldValue.isRecycled) {
-                    oldValue.recycle()
-                }
+            override fun entryRemoved(evicted: Boolean, key: Int, oldValue: Bitmap, newValue: Bitmap?) {
+                if (evicted && newValue !== oldValue && !oldValue.isRecycled) oldValue.recycle()
             }
         }
     }
@@ -161,6 +190,7 @@ fun SessionViewerScreen(
     var zoomScale by remember(activeRecord?.sessionDir?.name) { mutableFloatStateOf(1f) }
     var panOffset by remember(activeRecord?.sessionDir?.name) { mutableStateOf(Offset.Zero) }
     var tapReticle by remember(activeRecord?.sessionDir?.name) { mutableStateOf<Offset?>(null) }
+    var tappedDiopter by remember(activeRecord?.sessionDir?.name) { mutableFloatStateOf(0f) }
 
     val animatedPlanePos by animateFloatAsState(
         targetValue = targetPlanePos,
@@ -178,42 +208,32 @@ fun SessionViewerScreen(
                 snackbarHostState.showSnackbar(processingState.message)
                 onTransientConsumed()
             }
-
             is ProcessingState.Error -> {
                 snackbarHostState.showSnackbar(processingState.message)
                 onTransientConsumed()
             }
-
             else -> Unit
         }
     }
 
     LaunchedEffect(tapReticle) {
         if (tapReticle != null) {
-            kotlinx.coroutines.delay(900)
+            delay(1_100)
             tapReticle = null
         }
     }
 
-    // Load active session's preview merged image & focus_map.png.
-    // On high-mem devices (>= 12 GB), pre-decode ALL aligned planes in parallel for zero-stutter 60-120 fps scrubbing.
     LaunchedEffect(activeRecord?.sessionDir?.absolutePath, previewMaxEdge, deviceTier.isHighMemDevice) {
         val rec = activeRecord ?: return@LaunchedEffect
         val loadedMerged = withContext(Dispatchers.IO) {
             SessionStore.decodeMergedBitmap(rec.mergedFile, rec.metadata.rotationDegrees, previewMaxEdge)
         }
         val loadedMap = withContext(Dispatchers.IO) {
-            if (rec.focusMapFile.exists()) {
-                BitmapFactory.decodeFile(rec.focusMapFile.absolutePath)
-            } else {
-                null
-            }
+            if (rec.focusMapFile.exists()) BitmapFactory.decodeFile(rec.focusMapFile.absolutePath) else null
         }
         mergedBitmap = loadedMerged
         focusMapBitmap = loadedMap
-        if (rec.metadata.frameCount > 0) {
-            targetPlanePos = (rec.metadata.frameCount / 2).toFloat()
-        }
+        if (rec.metadata.frameCount > 0) targetPlanePos = (rec.metadata.frameCount / 2).toFloat()
 
         if (deviceTier.isHighMemDevice && rec.metadata.frameCount >= 2 && rec.planeFile(0).exists()) {
             val semaphore = Semaphore(deviceTier.workerThreads)
@@ -222,15 +242,8 @@ fun SessionViewerScreen(
                     async(Dispatchers.IO) {
                         semaphore.withPermit {
                             if (planeLruCache.get(idx) == null) {
-                                val bmp = SessionStore.decodeOrientedBitmap(
-                                    rec.planeFile(idx),
-                                    rec.metadata.rotationDegrees,
-                                    previewMaxEdge
-                                )
-                                idx to bmp
-                            } else {
-                                idx to null
-                            }
+                                idx to SessionStore.decodeOrientedBitmap(rec.planeFile(idx), rec.metadata.rotationDegrees, previewMaxEdge)
+                            } else idx to null
                         }
                     }
                 }.awaitAll()
@@ -246,23 +259,16 @@ fun SessionViewerScreen(
         }
     }
 
-    // Standard-RAM fallback: preload adjacent preview planes (i-1, i, i+1) into bounded LruCache when scrubbing
-    LaunchedEffect(activeRecord?.sessionDir?.absolutePath, isRefocusMode, floor(animatedPlanePos).toInt(), previewMaxEdge) {
+    LaunchedEffect(activeRecord?.sessionDir?.absolutePath, viewerMode, floor(animatedPlanePos).toInt(), previewMaxEdge) {
         val rec = activeRecord ?: return@LaunchedEffect
-        if (deviceTier.isHighMemDevice || !isRefocusMode || !canRefocus) return@LaunchedEffect
+        if (deviceTier.isHighMemDevice || viewerMode == ViewerMode.ALL_IN_FOCUS || !canRefocus) return@LaunchedEffect
         val center = floor(animatedPlanePos).toInt().coerceIn(0, rec.metadata.frameCount - 1)
-        val needed = listOf(center, center + 1, center - 1, center + 2)
-            .filter { it in 0 until rec.metadata.frameCount }
-
+        val needed = listOf(center, center + 1, center - 1, center + 2).filter { it in 0 until rec.metadata.frameCount }
         var updated = false
         for (idx in needed) {
             if (planeLruCache.get(idx) == null) {
                 val bmp = withContext(Dispatchers.IO) {
-                    SessionStore.decodeOrientedBitmap(
-                        rec.planeFile(idx),
-                        rec.metadata.rotationDegrees,
-                        previewMaxEdge
-                    )
+                    SessionStore.decodeOrientedBitmap(rec.planeFile(idx), rec.metadata.rotationDegrees, previewMaxEdge)
                 }
                 if (bmp != null) {
                     planeLruCache.put(idx, bmp)
@@ -273,24 +279,18 @@ fun SessionViewerScreen(
         if (updated) cacheTick++
     }
 
-    // Load strip thumbnails lazily
     LaunchedEffect(sessions) {
         for (rec in sessions) {
             val key = rec.sessionDir.absolutePath
             if (!stripThumbs.containsKey(key)) {
                 val thumb = withContext(Dispatchers.IO) {
-                    SessionStore.decodeMergedBitmap(
-                        rec.mergedFile,
-                        rec.metadata.rotationDegrees,
-                        STRIP_THUMB_EDGE
-                    )
+                    SessionStore.decodeMergedBitmap(rec.mergedFile, rec.metadata.rotationDegrees, STRIP_THUMB_EDGE)
                 }
                 if (thumb != null) stripThumbs[key] = thumb
             }
         }
     }
 
-    // Recycle session bitmaps on session switch / dispose
     DisposableEffect(activeRecord?.sessionDir?.absolutePath) {
         onDispose {
             mergedBitmap?.recycle()
@@ -310,580 +310,514 @@ fun SessionViewerScreen(
         }
     }
 
+    // Delete confirm dialog styled in Liquid Glass + OriginOS blur
     if (showDeleteConfirm && activeRecord != null) {
         val reclaimLabel = SessionStore.formatSizeMb(activeRecord.sizeBytes)
-        AlertDialog(
-            onDismissRequest = { showDeleteConfirm = false },
-            containerColor = StackSurface,
-            title = { Text("Delete Session ($reclaimLabel)?", color = StackTextPrimary) },
-            text = {
+        Dialog(onDismissRequest = { showDeleteConfirm = false }, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+            val win = (LocalView.current.parent as? DialogWindowProvider)?.window
+            LaunchedEffect(win) { applyOriginOsWindowBlur(win) }
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 18.dp)
+                    .liquidGlass(RoundedCornerShape(28.dp))
+                    .padding(20.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Text("Delete Session ($reclaimLabel)?", style = MaterialTheme.typography.titleMedium, color = c.textPrimary)
                 Text(
                     buildString {
                         append("Deletes merged photo, aligned focus planes")
-                        if (activeRecord.rawCount > 0) {
-                            append(", and ${activeRecord.rawCount} full-resolution RAW DNGs")
-                        }
-                        append(". Reclaims ~$reclaimLabel of storage.")
+                        if (activeRecord.rawCount > 0) append(", and ${activeRecord.rawCount} lossless RAW DNGs")
+                        append(". Reclaims ~$reclaimLabel.")
                     },
-                    color = StackTextSecondary
+                    style = MaterialTheme.typography.bodySmall,
+                    color = c.textSecondary
                 )
-            },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        showDeleteConfirm = false
-                        onDeleteSession(activeRecord)
-                    },
-                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFDC2626))
-                ) {
-                    Text("Delete & Free $reclaimLabel", color = Color.White)
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { showDeleteConfirm = false }) {
-                    Text("Cancel", color = StackTextSecondary)
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                    TextButton(onClick = { showDeleteConfirm = false }) {
+                        Text("Cancel", color = c.textSecondary)
+                    }
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Button(
+                        onClick = {
+                            showDeleteConfirm = false
+                            onDeleteSession(activeRecord)
+                        },
+                        colors = ButtonDefaults.buttonColors(containerColor = c.danger, contentColor = Color.White),
+                        shape = RoundedCornerShape(50)
+                    ) {
+                        Text("Delete & Free $reclaimLabel")
+                    }
                 }
             }
-        )
+        }
     }
 
-    Scaffold(
-        containerColor = StackObsidian,
-        snackbarHost = { SnackbarHost(hostState = snackbarHostState) }
-    ) { innerPadding ->
-        Column(
+    // OriginOS Native-Blur Info Bottom Sheet
+    if (showInfoSheet && activeRecord != null) {
+        val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        ModalBottomSheet(
+            onDismissRequest = { showInfoSheet = false },
+            sheetState = sheetState,
+            containerColor = Color.Transparent,
+            dragHandle = null
+        ) {
+            val win = (LocalView.current.parent as? DialogWindowProvider)?.window
+            LaunchedEffect(win) { applyOriginOsWindowBlur(win) }
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 8.dp)
+                    .navigationBarsPadding()
+                    .liquidGlass(RoundedCornerShape(28.dp))
+                    .padding(18.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text("Session Info", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold, color = c.textPrimary)
+                InfoRow("Captured", formatReadableDate(activeRecord.metadata.timestamp))
+                activeRecord.metadata.lensSummary?.let { InfoRow("Lens", it) }
+                activeRecord.metadata.resolutionSummary?.let { InfoRow("Resolution", it) }
+                activeRecord.metadata.timingSummary?.let { InfoRow("Timings", it) }
+                InfoRow(
+                    "RAW DNGs",
+                    if (activeRecord.rawCount > 0) "${activeRecord.rawCount} files (~${SessionStore.formatSizeMb(activeRecord.perRawFrameBytes)}/ea)" else "None"
+                )
+                InfoRow("Session / Total", "${SessionStore.formatSizeMb(activeRecord.sizeBytes)} / ${SessionStore.formatSizeMb(totalSessionsSizeBytes)}")
+                Text(
+                    text = activeRecord.sessionDir.absolutePath,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = c.textSecondary,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                    TextButton(onClick = { onExportMergedCopy(activeRecord) }) {
+                        Text("Save Copy", color = c.textPrimary)
+                    }
+                    TextButton(onClick = { showInfoSheet = false }) {
+                        Text("Close", color = c.accent, fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
+        }
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(c.obsidianBg)
+    ) {
+        // FULL-BLEED PHOTO CANVAS (Haze source)
+        val idxA = floor(animatedPlanePos).toInt().coerceIn(0, max(0, (activeRecord?.metadata?.frameCount ?: 1) - 1))
+        val idxB = min(idxA + 1, max(0, (activeRecord?.metadata?.frameCount ?: 1) - 1))
+        val frac = (animatedPlanePos - idxA).coerceIn(0f, 1f)
+        val bmpA = remember(cacheTick, idxA) { planeLruCache.get(idxA) }
+        val bmpB = remember(cacheTick, idxB) { planeLruCache.get(idxB) }
+
+        Box(
             modifier = Modifier
                 .fillMaxSize()
-                .background(StackObsidian)
-                .padding(innerPadding)
+                .haze(state = viewerHazeState)
+                .pointerInput(activeRecord?.sessionDir?.absolutePath, viewerMode) {
+                    if (viewerMode == ViewerMode.COMPARE) {
+                        detectHorizontalDragGestures { change, _ ->
+                            change.consume()
+                            if (size.width > 0) {
+                                splitRatio = (change.position.x / size.width).coerceIn(0.05f, 0.95f)
+                            }
+                        }
+                    } else {
+                        detectTransformGestures { _, pan, zoom, _ ->
+                            val newScale = (zoomScale * zoom).coerceIn(1f, 5f)
+                            zoomScale = newScale
+                            panOffset = if (newScale > 1f) {
+                                val maxX = (size.width * (newScale - 1f)) / 2f
+                                val maxY = (size.height * (newScale - 1f)) / 2f
+                                Offset((panOffset.x + pan.x).coerceIn(-maxX, maxX), (panOffset.y + pan.y).coerceIn(-maxY, maxY))
+                            } else Offset.Zero
+                        }
+                    }
+                }
+                .pointerInput(activeRecord?.sessionDir?.absolutePath, focusMapBitmap, canRefocus, viewerMode) {
+                    detectTapGestures(
+                        onDoubleTap = {
+                            if (viewerMode != ViewerMode.COMPARE) {
+                                zoomScale = if (zoomScale > 1.2f) 1f else 2.5f
+                                panOffset = Offset.Zero
+                            }
+                        },
+                        onTap = { tapOffset ->
+                            val rec = activeRecord ?: return@detectTapGestures
+                            val fmap = focusMapBitmap
+                            if (canRefocus && fmap != null && viewerMode != ViewerMode.COMPARE && size.width > 0 && size.height > 0) {
+                                val cx = size.width / 2f
+                                val cy = size.height / 2f
+                                val nx = (((tapOffset.x - cx - panOffset.x) / zoomScale + cx) / size.width).coerceIn(0f, 1f)
+                                val ny = (((tapOffset.y - cy - panOffset.y) / zoomScale + cy) / size.height).coerceIn(0f, 1f)
+                                val (mapNx, mapNy) = unrotateNorm(nx, ny, rec.metadata.rotationDegrees)
+                                val px = (mapNx * (fmap.width - 1)).toInt().coerceIn(0, fmap.width - 1)
+                                val py = (mapNy * (fmap.height - 1)).toInt().coerceIn(0, fmap.height - 1)
+                                val planeIdx = (fmap.getPixel(px, py) and 0xFF).coerceIn(0, rec.metadata.frameCount - 1)
+                                viewerMode = ViewerMode.REFOCUS
+                                targetPlanePos = planeIdx.toFloat()
+                                tappedDiopter = rec.metadata.diopters.getOrElse(planeIdx) { 0f }
+                                tapReticle = tapOffset
+                            }
+                        }
+                    )
+                },
+            contentAlignment = Alignment.Center
         ) {
-            // Top bar with disk-size badge
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 6.dp, vertical = 6.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                IconButton(onClick = onBack) {
-                    Icon(
-                        imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
-                        contentDescription = "Back to camera",
-                        tint = StackTextPrimary
-                    )
+            if (activeRecord == null) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Text("No saved sessions yet", color = c.textPrimary)
+                    Spacer(modifier = Modifier.height(8.dp))
+                    OutlinedButton(onClick = { onOpenSystemGallery(null) }) {
+                        Text("System Gallery", color = c.textPrimary)
+                    }
                 }
-
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = activeRecord?.metadata?.timestamp ?: "Sessions",
-                        style = MaterialTheme.typography.titleSmall,
-                        color = StackTextPrimary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    if (activeRecord != null) {
-                        Row(
-                            horizontalArrangement = Arrangement.spacedBy(5.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            MiniBadge(activeRecord.badgeLabel, Color(0xFF94A3B8))
-                            activeRecord.metadata.lensSummary?.let { lens ->
-                                MiniBadge(lens, Color(0xFFFBBF24))
-                            }
-                            if (activeRecord.metadata.hasHdr) {
-                                MiniBadge("HDR", MaterialTheme.colorScheme.secondary)
-                            }
+            } else {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .graphicsLayer {
+                            scaleX = zoomScale
+                            scaleY = zoomScale
+                            translationX = panOffset.x
+                            translationY = panOffset.y
+                        },
+                    contentAlignment = Alignment.Center
+                ) {
+                    when (viewerMode) {
+                        ViewerMode.ALL_IN_FOCUS -> {
+                            mergedBitmap?.takeIf { !it.isRecycled }?.let {
+                                Image(it.asImageBitmap(), "All-in-focus", contentScale = ContentScale.Fit, modifier = Modifier.fillMaxSize())
+                            } ?: CircularProgressIndicator(color = c.accent)
                         }
-                    }
-                }
-
-                if (activeRecord != null) {
-                    IconButton(onClick = { shareSession(context, activeRecord) }) {
-                        Icon(
-                            imageVector = Icons.Rounded.Share,
-                            contentDescription = "Share photo",
-                            tint = StackTextPrimary
-                        )
-                    }
-                    IconButton(onClick = { onExportMergedCopy(activeRecord) }) {
-                        Icon(
-                            imageVector = Icons.Rounded.Download,
-                            contentDescription = "Save copy to gallery",
-                            tint = StackTextPrimary
-                        )
-                    }
-                    IconButton(onClick = { showDeleteConfirm = true }) {
-                        Icon(
-                            imageVector = Icons.Rounded.Delete,
-                            contentDescription = "Delete session",
-                            tint = Color(0xFFF87171)
-                        )
-                    }
-                }
-            }
-
-            // Main zoomable image canvas
-            BoxWithConstraints(
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxWidth()
-                    .padding(horizontal = 10.dp)
-                    .clip(RoundedCornerShape(18.dp))
-                    .clipToBounds()
-                    .background(StackSurface),
-                contentAlignment = Alignment.Center
-            ) {
-                if (activeRecord == null) {
-                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                        Text("No saved sessions yet", color = StackTextPrimary)
-                        Spacer(modifier = Modifier.height(8.dp))
-                        OutlinedButton(onClick = { onOpenSystemGallery(null) }) {
-                            Icon(Icons.Rounded.PhotoLibrary, contentDescription = null, modifier = Modifier.size(18.dp))
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text("System Gallery")
-                        }
-                    }
-                } else {
-                    val idxA = floor(animatedPlanePos)
-                        .toInt()
-                        .coerceIn(0, max(0, activeRecord.metadata.frameCount - 1))
-                    val idxB = min(idxA + 1, max(0, activeRecord.metadata.frameCount - 1))
-                    val frac = (animatedPlanePos - idxA).coerceIn(0f, 1f)
-                    // Read cacheTick so recomposition picks up newly cached planes
-                    val bmpA = remember(cacheTick, idxA) { planeLruCache.get(idxA) }
-                    val bmpB = remember(cacheTick, idxB) { planeLruCache.get(idxB) }
-
-                    Box(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .pointerInput(activeRecord.sessionDir.absolutePath) {
-                                detectTransformGestures { _, pan, zoom, _ ->
-                                    val newScale = (zoomScale * zoom).coerceIn(1f, 5f)
-                                    zoomScale = newScale
-                                    panOffset = if (newScale > 1f) {
-                                        val maxPanX = (size.width * (newScale - 1f)) / 2f
-                                        val maxPanY = (size.height * (newScale - 1f)) / 2f
-                                        Offset(
-                                            (panOffset.x + pan.x).coerceIn(-maxPanX, maxPanX),
-                                            (panOffset.y + pan.y).coerceIn(-maxPanY, maxPanY)
-                                        )
-                                    } else {
-                                        Offset.Zero
-                                    }
-                                }
-                            }
-                            .pointerInput(activeRecord.sessionDir.absolutePath, focusMapBitmap, canRefocus) {
-                                detectTapGestures(
-                                    onDoubleTap = {
-                                        zoomScale = if (zoomScale > 1.2f) 1f else 2.5f
-                                        panOffset = Offset.Zero
-                                    },
-                                    onTap = { tapOffset ->
-                                        val fmap = focusMapBitmap
-                                        if (canRefocus && fmap != null && size.width > 0 && size.height > 0) {
-                                            val cx = size.width / 2f
-                                            val cy = size.height / 2f
-                                            val unzoomedX = (tapOffset.x - cx - panOffset.x) / zoomScale + cx
-                                            val unzoomedY = (tapOffset.y - cy - panOffset.y) / zoomScale + cy
-                                            val nx = (unzoomedX / size.width).coerceIn(0f, 1f)
-                                            val ny = (unzoomedY / size.height).coerceIn(0f, 1f)
-
-                                            val (mapNx, mapNy) = unrotateNormalized(
-                                                nx, ny, activeRecord.metadata.rotationDegrees
-                                            )
-                                            val px = (mapNx * (fmap.width - 1)).toInt().coerceIn(0, fmap.width - 1)
-                                            val py = (mapNy * (fmap.height - 1)).toInt().coerceIn(0, fmap.height - 1)
-                                            val planeIdx = (fmap.getPixel(px, py) and 0xFF)
-                                                .coerceIn(0, activeRecord.metadata.frameCount - 1)
-
-                                            isRefocusMode = true
-                                            targetPlanePos = planeIdx.toFloat()
-                                            tapReticle = tapOffset
-                                        }
-                                    }
-                                )
-                            },
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .graphicsLayer {
-                                    scaleX = zoomScale
-                                    scaleY = zoomScale
-                                    translationX = panOffset.x
-                                    translationY = panOffset.y
-                                },
-                            contentAlignment = Alignment.Center
-                        ) {
-                            if (isRefocusMode && canRefocus && bmpA != null && !bmpA.isRecycled) {
-                                Image(
-                                    bitmap = bmpA.asImageBitmap(),
-                                    contentDescription = "Refocused plane $idxA",
-                                    contentScale = ContentScale.Fit,
-                                    modifier = Modifier.fillMaxSize()
-                                )
+                        ViewerMode.REFOCUS -> {
+                            if (bmpA != null && !bmpA.isRecycled) {
+                                Image(bmpA.asImageBitmap(), "Refocus plane $idxA", contentScale = ContentScale.Fit, modifier = Modifier.fillMaxSize())
                                 if (bmpB != null && !bmpB.isRecycled && idxB != idxA && frac > 0.01f) {
                                     Image(
-                                        bitmap = bmpB.asImageBitmap(),
-                                        contentDescription = "Refocused plane $idxB",
+                                        bmpB.asImageBitmap(),
+                                        "Refocus plane $idxB",
                                         contentScale = ContentScale.Fit,
-                                        modifier = Modifier
-                                            .fillMaxSize()
-                                            .alpha(frac)
+                                        modifier = Modifier.fillMaxSize().alpha(frac)
                                     )
                                 }
-                            } else if (mergedBitmap != null && !mergedBitmap!!.isRecycled) {
-                                Image(
-                                    bitmap = mergedBitmap!!.asImageBitmap(),
-                                    contentDescription = "All-in-focus stacked image",
-                                    contentScale = ContentScale.Fit,
-                                    modifier = Modifier.fillMaxSize()
-                                )
                             } else {
-                                CircularProgressIndicator(color = MaterialTheme.colorScheme.primary)
+                                mergedBitmap?.takeIf { !it.isRecycled }?.let {
+                                    Image(it.asImageBitmap(), "All-in-focus", contentScale = ContentScale.Fit, modifier = Modifier.fillMaxSize())
+                                }
                             }
                         }
-
-                        tapReticle?.let { pt ->
+                        ViewerMode.COMPARE -> {
+                            // Right side: current optical plane
+                            bmpA?.takeIf { !it.isRecycled }?.let {
+                                Image(it.asImageBitmap(), "Plane", contentScale = ContentScale.Fit, modifier = Modifier.fillMaxSize())
+                            }
+                            // Left side: All-in-Focus clipped to splitRatio
+                            mergedBitmap?.takeIf { !it.isRecycled }?.let {
+                                Image(
+                                    it.asImageBitmap(),
+                                    "All-in-focus compare",
+                                    contentScale = ContentScale.Fit,
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .drawWithContent {
+                                            clipRect(right = size.width * splitRatio) {
+                                                this@drawWithContent.drawContent()
+                                            }
+                                        }
+                                )
+                            }
                             Canvas(modifier = Modifier.fillMaxSize()) {
-                                drawCircle(
-                                    color = Color(0xFFFFB74D),
-                                    radius = 28.dp.toPx(),
-                                    center = pt,
-                                    style = Stroke(width = 2.dp.toPx())
-                                )
-                            }
-                        }
-                    }
-
-                    if (processingState is ProcessingState.Merging) {
-                        Surface(
-                            shape = RoundedCornerShape(14.dp),
-                            color = Color(0xD90A0B0E),
-                            modifier = Modifier
-                                .align(Alignment.BottomCenter)
-                                .padding(bottom = 12.dp)
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                CircularProgressIndicator(
-                                    modifier = Modifier.size(16.dp),
-                                    strokeWidth = 2.dp,
-                                    color = MaterialTheme.colorScheme.primary
-                                )
-                                Spacer(modifier = Modifier.width(8.dp))
-                                Text(processingState.label, color = StackTextPrimary, fontSize = 12.sp)
+                                val x = size.width * splitRatio
+                                drawLine(c.accent, Offset(x, 0f), Offset(x, size.height), strokeWidth = 2.dp.toPx())
+                                drawCircle(c.accent, radius = 14.dp.toPx(), center = Offset(x, size.height / 2f))
+                                drawCircle(c.onAccent, radius = 5.dp.toPx(), center = Offset(x, size.height / 2f))
                             }
                         }
                     }
                 }
             }
+        }
 
-            Spacer(modifier = Modifier.height(8.dp))
-
-            // Controls + expandable RAW Info row
-            if (activeRecord != null) {
+        // Tap-to-focus glowing reticle + frosted pill
+        tapReticle?.let { pt ->
+            Canvas(modifier = Modifier.fillMaxSize()) {
+                drawCircle(c.accent, radius = 26.dp.toPx(), center = pt, style = Stroke(2.dp.toPx()))
+                drawLine(c.accent, Offset(pt.x - 10.dp.toPx(), pt.y), Offset(pt.x + 10.dp.toPx(), pt.y), 1.5.dp.toPx())
+                drawLine(c.accent, Offset(pt.x, pt.y - 10.dp.toPx()), Offset(pt.x, pt.y + 10.dp.toPx()), 1.5.dp.toPx())
+            }
+            Box(modifier = Modifier.fillMaxSize()) {
                 Surface(
-                    shape = RoundedCornerShape(16.dp),
-                    color = StackSurface,
+                    color = Color.Transparent,
+                    shape = RoundedCornerShape(50),
+                    modifier = Modifier
+                        .offset { IntOffset((pt.x - 46.dp.toPx()).toInt().coerceAtLeast(16), (pt.y + 32.dp.toPx()).toInt()) }
+                        .liquidGlass(RoundedCornerShape(50), isInnerLayer = true, hazeState = viewerHazeState)
+                ) {
+                    Text(
+                        text = String.format(Locale.US, "%.2f D • %s", tappedDiopter, diopterToDistLabel(tappedDiopter)),
+                        fontSize = 11.sp,
+                        color = c.textPrimary,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                    )
+                }
+            }
+        }
+
+        // FLOATING LIQUID-GLASS TOP BAR
+        Row(
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .fillMaxWidth()
+                .statusBarsPadding()
+                .padding(horizontal = 12.dp, vertical = 8.dp)
+                .liquidGlass(RoundedCornerShape(50), hazeState = viewerHazeState)
+                .padding(horizontal = 8.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(34.dp)
+                    .liquidGlass(CircleShape, isInnerLayer = true, hazeState = viewerHazeState)
+                    .clickable(onClick = onBack),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(Icons.AutoMirrored.Rounded.ArrowBack, "Back", tint = c.textPrimary, modifier = Modifier.size(18.dp))
+            }
+            Spacer(modifier = Modifier.width(8.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = activeRecord?.let { formatReadableDate(it.metadata.timestamp) } ?: "Sessions",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.Bold,
+                    color = c.textPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                if (activeRecord != null) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        activeRecord.metadata.lensSummary?.let { GlassBadge(it) }
+                        GlassBadge(activeRecord.badgeLabel)
+                    }
+                }
+            }
+            if (activeRecord != null) {
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    SmallGlassIcon(Icons.Rounded.Info, "Info", c.textPrimary) { showInfoSheet = true }
+                    SmallGlassIcon(Icons.Rounded.Share, "Share", c.textPrimary) { shareSession(context, activeRecord) }
+                    SmallGlassIcon(Icons.Rounded.Delete, "Delete", c.danger) { showDeleteConfirm = true }
+                }
+            }
+        }
+
+        // FLOATING BOTTOM REFOCUS CARD + FILMSTRIP
+        Column(
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .padding(horizontal = 12.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            if (activeRecord != null) {
+                Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 12.dp)
+                        .liquidGlass(RoundedCornerShape(26.dp), hazeState = viewerHazeState)
+                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Column(
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    // 3-Way Segmented Pill: All-in-Focus | Refocus | Compare
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .liquidGlass(RoundedCornerShape(50), isInnerLayer = true)
+                            .padding(3.dp),
+                        horizontalArrangement = Arrangement.spacedBy(3.dp)
                     ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            ModePillButton(
-                                text = "All-in-Focus",
-                                selected = !isRefocusMode,
-                                modifier = Modifier.weight(1f),
-                                onClick = { isRefocusMode = false }
-                            )
-                            ModePillButton(
-                                text = "Refocus",
-                                selected = isRefocusMode,
-                                enabled = canRefocus,
-                                modifier = Modifier.weight(1f),
-                                onClick = { isRefocusMode = true }
-                            )
-                        }
-
-                        AnimatedVisibility(visible = isRefocusMode && canRefocus) {
-                            val diopters = activeRecord.metadata.diopters
-                            val currentIdx = floor(animatedPlanePos).toInt()
-                                .coerceIn(0, max(0, diopters.lastIndex))
-                            val nextIdx = min(currentIdx + 1, max(0, diopters.lastIndex))
-                            val frac = (animatedPlanePos - currentIdx).coerceIn(0f, 1f)
-                            val displayDiopter = if (diopters.isNotEmpty()) {
-                                diopters[currentIdx] + (diopters[nextIdx] - diopters[currentIdx]) * frac
-                            } else {
-                                0f
-                            }
-
-                            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Text("Near", color = StackTextSecondary, fontSize = 11.sp)
-                                    Slider(
-                                        value = targetPlanePos,
-                                        onValueChange = { targetPlanePos = it },
-                                        valueRange = 0f..(activeRecord.metadata.frameCount - 1).toFloat(),
-                                        modifier = Modifier
-                                            .weight(1f)
-                                            .padding(horizontal = 6.dp)
-                                            .height(30.dp),
-                                        colors = SliderDefaults.colors(
-                                            thumbColor = MaterialTheme.colorScheme.primary,
-                                            activeTrackColor = MaterialTheme.colorScheme.primary,
-                                            inactiveTrackColor = StackSurfaceVariant
-                                        )
-                                    )
-                                    Text("Far", color = StackTextSecondary, fontSize = 11.sp)
-                                    Spacer(modifier = Modifier.width(8.dp))
-                                    Text(
-                                        text = String.format(Locale.US, "%.2f D", displayDiopter),
-                                        color = StackTextPrimary,
-                                        fontSize = 12.sp,
-                                        fontWeight = FontWeight.Medium
-                                    )
-                                }
-
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    OutlinedButton(
-                                        onClick = { onExportFocusRackMp4(activeRecord) },
-                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                                        modifier = Modifier.weight(1f)
-                                    ) {
-                                        Text("Export Rack MP4", fontSize = 11.sp, maxLines = 1)
-                                    }
-                                    Button(
-                                        onClick = { onExportRefocusedCopy(activeRecord, animatedPlanePos) },
-                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                                        modifier = Modifier.weight(1f),
-                                        colors = ButtonDefaults.buttonColors(
-                                            containerColor = MaterialTheme.colorScheme.primary,
-                                            contentColor = MaterialTheme.colorScheme.onPrimary
-                                        )
-                                    ) {
-                                        Text("Export Focus JPG", fontSize = 11.sp, maxLines = 1)
-                                    }
-                                }
-                            }
-                        }
-
-                        // Expandable RAW Info row
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(8.dp))
-                                .clickable { showRawInfo = !showRawInfo }
-                                .padding(vertical = 4.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween
-                        ) {
-                            Text(
-                                text = "RAW Info • ${activeRecord.badgeLabel}",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = StackTextSecondary
-                            )
-                            Icon(
-                                imageVector = if (showRawInfo) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
-                                contentDescription = "Toggle RAW Info",
-                                tint = StackTextSecondary,
-                                modifier = Modifier.size(18.dp)
-                            )
-                        }
-                        AnimatedVisibility(visible = showRawInfo) {
-                            Column(
+                        ViewerMode.entries.forEach { mode ->
+                            val selected = mode == viewerMode
+                            val enabled = mode == ViewerMode.ALL_IN_FOCUS || canRefocus
+                            Box(
                                 modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clip(RoundedCornerShape(10.dp))
-                                    .background(StackSurfaceVariant)
-                                    .padding(10.dp),
-                                verticalArrangement = Arrangement.spacedBy(3.dp)
+                                    .weight(1f)
+                                    .alpha(if (enabled) 1f else 0.4f)
+                                    .clip(RoundedCornerShape(50))
+                                    .background(if (selected) c.accent else Color.Transparent)
+                                    .clickable(enabled = enabled) { viewerMode = mode }
+                                    .padding(vertical = 6.dp),
+                                contentAlignment = Alignment.Center
                             ) {
                                 Text(
-                                    text = "DNGs: ${activeRecord.rawCount} files" +
-                                        if (activeRecord.perRawFrameBytes > 0L) {
-                                            " (~${SessionStore.formatSizeMb(activeRecord.perRawFrameBytes)} / frame)"
-                                        } else {
-                                            ""
-                                        },
+                                    text = mode.label,
                                     style = MaterialTheme.typography.labelSmall,
-                                    color = StackTextPrimary
+                                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                    color = if (selected) c.onAccent else c.textPrimary,
+                                    maxLines = 1
                                 )
-                                activeRecord.metadata.timingSummary?.let { timings ->
-                                    Text(
-                                        text = timings,
-                                        style = MaterialTheme.typography.labelSmall,
-                                        fontWeight = FontWeight.Medium,
-                                        color = MaterialTheme.colorScheme.primary
-                                    )
-                                }
-                                activeRecord.metadata.resolutionSummary?.let { resSummary ->
-                                    Text(
-                                        text = "Resolution: $resSummary",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = StackTextSecondary
-                                    )
-                                }
+                            }
+                        }
+                    }
+
+                    // Vernier Focus Slider with dots at every real optical plane
+                    AnimatedVisibility(visible = viewerMode != ViewerMode.ALL_IN_FOCUS && canRefocus) {
+                        val diopters = activeRecord.metadata.diopters
+                        val dIdx = floor(animatedPlanePos).toInt().coerceIn(0, max(0, diopters.lastIndex))
+                        val dNext = min(dIdx + 1, max(0, diopters.lastIndex))
+                        val f = (animatedPlanePos - dIdx).coerceIn(0f, 1f)
+                        val curD = if (diopters.isNotEmpty()) diopters[dIdx] + (diopters[dNext] - diopters[dIdx]) * f else 0f
+
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                Text("Near", style = MaterialTheme.typography.labelSmall, color = c.textSecondary)
                                 Text(
-                                    text = "Session size: ${SessionStore.formatSizeMb(activeRecord.sizeBytes)} • All sessions: ${SessionStore.formatSizeMb(totalSessionsSizeBytes)}",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = StackTextSecondary
+                                    text = String.format(Locale.US, "%.2f D", curD),
+                                    style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
+                                    fontWeight = FontWeight.Bold,
+                                    color = c.accent
                                 )
-                                Text(
-                                    text = "Path: ${activeRecord.sessionDir.absolutePath}",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = StackTextSecondary
+                                Text("Far", style = MaterialTheme.typography.labelSmall, color = c.textSecondary)
+                            }
+                            Box(modifier = Modifier.fillMaxWidth().height(30.dp), contentAlignment = Alignment.Center) {
+                                Canvas(modifier = Modifier.fillMaxWidth().height(10.dp)) {
+                                    val count = max(2, activeRecord.metadata.frameCount)
+                                    for (i in 0 until count) {
+                                        val x = size.width * (i.toFloat() / (count - 1))
+                                        drawCircle(c.light.copy(alpha = 0.5f), radius = 2.dp.toPx(), center = Offset(x, size.height / 2f))
+                                    }
+                                }
+                                Slider(
+                                    value = targetPlanePos,
+                                    onValueChange = { targetPlanePos = it },
+                                    valueRange = 0f..(activeRecord.metadata.frameCount - 1).toFloat(),
+                                    colors = SliderDefaults.colors(
+                                        thumbColor = c.accent,
+                                        activeTrackColor = c.accent,
+                                        inactiveTrackColor = c.light.copy(alpha = 0.16f)
+                                    )
                                 )
+                            }
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                OutlinedButton(
+                                    onClick = { onExportFocusRackMp4(activeRecord) },
+                                    shape = RoundedCornerShape(50),
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Text("Export Rack MP4", fontSize = 11.sp, color = c.textPrimary, maxLines = 1)
+                                }
+                                Button(
+                                    onClick = { onExportRefocusedCopy(activeRecord, animatedPlanePos) },
+                                    shape = RoundedCornerShape(50),
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                                    colors = ButtonDefaults.buttonColors(containerColor = c.accent, contentColor = c.onAccent),
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Text("Export Focus JPG", fontSize = 11.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+                                }
                             }
                         }
                     }
                 }
             }
 
-            Spacer(modifier = Modifier.height(6.dp))
-
-            // Horizontal session strip with disk size badges + System Gallery button
+            // Bottom Filmstrip + System Gallery pill
             Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 12.dp, vertical = 6.dp),
-                verticalAlignment = Alignment.CenterVertically
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 LazyRow(
                     modifier = Modifier.weight(1f),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     itemsIndexed(sessions) { idx, rec ->
-                        val isSelected = idx == selectedIndex
+                        val isSel = idx == selectedIndex
                         val thumb = stripThumbs[rec.sessionDir.absolutePath]
                         Box(
                             modifier = Modifier
-                                .size(64.dp)
+                                .size(54.dp)
                                 .clip(RoundedCornerShape(10.dp))
-                                .background(StackSurfaceVariant)
+                                .background(c.glassInnerFill)
                                 .border(
-                                    width = if (isSelected) 2.dp else 1.dp,
-                                    color = if (isSelected) MaterialTheme.colorScheme.primary else Color(0xFF2B313D),
+                                    width = if (isSel) 2.dp else 1.dp,
+                                    color = if (isSel) c.accent else c.light.copy(alpha = 0.2f),
                                     shape = RoundedCornerShape(10.dp)
                                 )
-                                .clickable { onSelectSession(idx) },
-                            contentAlignment = Alignment.Center
+                                .clickable { onSelectSession(idx) }
                         ) {
                             if (thumb != null && !thumb.isRecycled) {
-                                Image(
-                                    bitmap = thumb.asImageBitmap(),
-                                    contentDescription = rec.metadata.timestamp,
-                                    contentScale = ContentScale.Crop,
-                                    modifier = Modifier.fillMaxSize()
-                                )
-                            }
-                            Surface(
-                                color = Color(0xCC0A0B0E),
-                                modifier = Modifier
-                                    .align(Alignment.BottomCenter)
-                                    .fillMaxWidth()
-                            ) {
-                                Text(
-                                    text = if (rec.rawCount > 0) {
-                                        "${SessionStore.formatSizeMb(rec.sizeBytes)}•${rec.rawCount}R"
-                                    } else {
-                                        SessionStore.formatSizeMb(rec.sizeBytes)
-                                    },
-                                    color = Color.White,
-                                    fontSize = 8.sp,
-                                    maxLines = 1,
-                                    modifier = Modifier.padding(horizontal = 3.dp, vertical = 1.dp)
-                                )
+                                Image(thumb.asImageBitmap(), rec.metadata.timestamp, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
                             }
                         }
                     }
                 }
-                Spacer(modifier = Modifier.width(8.dp))
-                OutlinedButton(
-                    onClick = {
-                        val uri = activeRecord?.metadata?.mergedUri?.let(Uri::parse)
-                        onOpenSystemGallery(uri)
-                    },
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp)
+                Row(
+                    modifier = Modifier
+                        .liquidGlass(RoundedCornerShape(50), hazeState = viewerHazeState)
+                        .clickable { onOpenSystemGallery(activeRecord?.metadata?.mergedUri?.let(Uri::parse)) }
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp)
                 ) {
-                    Icon(
-                        imageVector = Icons.Rounded.PhotoLibrary,
-                        contentDescription = "System Gallery",
-                        modifier = Modifier.size(16.dp)
-                    )
-                    Spacer(modifier = Modifier.width(4.dp))
-                    Text("Gallery", fontSize = 12.sp)
+                    Icon(Icons.Rounded.PhotoLibrary, "System Gallery", tint = c.textPrimary, modifier = Modifier.size(16.dp))
+                    Text("Gallery", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.SemiBold, color = c.textPrimary)
                 }
             }
         }
-    }
-}
 
-@Composable
-private fun MiniBadge(text: String, tint: Color) {
-    Surface(
-        shape = RoundedCornerShape(4.dp),
-        color = tint.copy(alpha = 0.2f)
-    ) {
-        Text(
-            text = text,
-            color = tint,
-            fontSize = 10.sp,
-            fontWeight = FontWeight.Bold,
-            modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
+        SnackbarHost(
+            hostState = snackbarHostState,
+            modifier = Modifier.align(Alignment.TopCenter).statusBarsPadding().padding(top = 72.dp)
         )
     }
 }
 
 @Composable
-private fun ModePillButton(
-    text: String,
-    selected: Boolean,
-    enabled: Boolean = true,
-    modifier: Modifier = Modifier,
-    onClick: () -> Unit
-) {
-    Surface(
-        shape = RoundedCornerShape(50),
-        color = if (selected) MaterialTheme.colorScheme.primary else StackSurfaceVariant,
-        modifier = modifier
-            .alpha(if (enabled) 1f else 0.4f)
-            .clip(RoundedCornerShape(50))
-            .clickable(enabled = enabled, onClick = onClick)
+private fun GlassBadge(text: String) {
+    val c = LocalStackColors.current
+    Box(
+        modifier = Modifier
+            .liquidGlass(RoundedCornerShape(6.dp), isInnerLayer = true)
+            .padding(horizontal = 5.dp, vertical = 1.dp)
     ) {
-        Box(
-            modifier = Modifier.padding(vertical = 8.dp),
-            contentAlignment = Alignment.Center
-        ) {
-            Text(
-                text = text,
-                fontSize = 12.sp,
-                fontWeight = FontWeight.Medium,
-                color = if (selected) MaterialTheme.colorScheme.onPrimary else StackTextPrimary
-            )
-        }
+        Text(text, fontSize = 9.sp, fontWeight = FontWeight.SemiBold, color = c.textPrimary)
     }
 }
 
-private fun unrotateNormalized(nx: Float, ny: Float, rotationDegrees: Int): Pair<Float, Float> {
-    return when ((rotationDegrees % 360 + 360) % 360) {
+@Composable
+private fun SmallGlassIcon(icon: androidx.compose.ui.graphics.vector.ImageVector, desc: String, tint: Color, onClick: () -> Unit) {
+    Box(
+        modifier = Modifier
+            .size(32.dp)
+            .liquidGlass(CircleShape, isInnerLayer = true)
+            .clickable(onClick = onClick),
+        contentAlignment = Alignment.Center
+    ) {
+        Icon(icon, desc, tint = tint, modifier = Modifier.size(16.dp))
+    }
+}
+
+@Composable
+private fun InfoRow(label: String, value: String) {
+    val c = LocalStackColors.current
+    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+        Text(label, style = MaterialTheme.typography.labelSmall, color = c.textSecondary)
+        Text(value, style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Medium, color = c.textPrimary)
+    }
+}
+
+private fun unrotateNorm(nx: Float, ny: Float, rotationDegrees: Int): Pair<Float, Float> {
+    return when (((rotationDegrees % 360) + 360) % 360) {
         90 -> Pair(ny, 1f - nx)
         270 -> Pair(1f - ny, nx)
         180 -> Pair(1f - nx, 1f - ny)
@@ -892,18 +826,15 @@ private fun unrotateNormalized(nx: Float, ny: Float, rotationDegrees: Int): Pair
 }
 
 private fun shareSession(context: android.content.Context, record: SessionRecord) {
-    if (!record.mergedFile.exists()) return
-    val uri = FileProvider.getUriForFile(
-        context,
-        "${context.packageName}.fileprovider",
-        record.mergedFile
-    )
+    val file = record.mergedFile
+    if (!file.exists()) return
+    val uri = runCatching {
+        FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+    }.getOrNull() ?: return
     val intent = Intent(Intent.ACTION_SEND).apply {
         type = "image/jpeg"
         putExtra(Intent.EXTRA_STREAM, uri)
         addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
     }
-    runCatching {
-        context.startActivity(Intent.createChooser(intent, "Share StackCam Photo"))
-    }
+    runCatching { context.startActivity(Intent.createChooser(intent, "Share StackCam Photo")) }
 }

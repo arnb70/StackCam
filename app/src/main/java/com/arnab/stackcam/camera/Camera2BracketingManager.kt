@@ -56,23 +56,6 @@ import kotlin.math.pow
 import kotlin.math.roundToInt
 import kotlin.math.roundToLong
 
-enum class ResolutionTier(val label: String) {
-    STANDARD("Std"),
-    MID("Mid"),
-    MAX("Max")
-}
-
-data class LensResolutionOption(
-    val tier: ResolutionTier,
-    val yuvSize: Size,
-    val targetOutputSize: Size,
-    val rawSize: Size?,
-    val isMaxResPixelMode: Boolean,
-    val requiresDownsample: Boolean,
-    val megapixels: Int,
-    val available: Boolean
-)
-
 data class CameraModule(
     val id: String,
     val physicalId: String?,
@@ -192,11 +175,6 @@ class Camera2BracketingManager(private val context: Context) {
         private set
     var isHiResEnabled: Boolean = false
         private set
-    var resolutionOptions: List<LensResolutionOption> = emptyList()
-        private set
-    var activeResolutionOption: LensResolutionOption? = null
-        private set
-    private val selectedTierByLensKey = mutableMapOf<String, ResolutionTier>()
     var supportsEdgeOff: Boolean = false
         private set
     var supportsEdgeMinimal: Boolean = false
@@ -224,12 +202,52 @@ class Camera2BracketingManager(private val context: Context) {
     private var sessionIncludesPeaking: Boolean = false
 
     private val isPeakingEnabled = AtomicBoolean(false)
+    private val isHistogramEnabled = AtomicBoolean(true)
     private val peakingBusy = AtomicBoolean(false)
     private val peakingProcessor = FocusPeakingProcessor()
+    private val histogramBins = FloatArray(32)
+    private val histogramCounts = IntArray(32)
+    private var lastHistogramEmitMs = 0L
+    private var lastTelemetryEmitMs = 0L
+
+    @Volatile
+    private var manualIsoOverride: Int? = null
+    @Volatile
+    private var manualShutterOverrideNs: Long? = null
+    @Volatile
+    private var telemetryCallback: ((shutterNs: Long, iso: Int) -> Unit)? = null
+    @Volatile
+    private var histogramCallback: ((FloatArray) -> Unit)? = null
     @Volatile
     private var peakingExecutor: ExecutorService? = null
     @Volatile
     private var peakingCallback: ((Bitmap?) -> Unit)? = null
+
+    fun setTelemetryCallback(cb: ((shutterNs: Long, iso: Int) -> Unit)?) {
+        telemetryCallback = cb
+    }
+
+    fun setHistogramCallback(cb: ((FloatArray) -> Unit)?) {
+        histogramCallback = cb
+    }
+
+    fun setRollAngleCallback(cb: ((Float) -> Unit)?) {
+        imuTracker.onRollDegreesChanged = cb
+        if (cb != null) imuTracker.startHorizonListener() else imuTracker.stopHorizonListener()
+    }
+
+    fun setHistogramEnabled(enabled: Boolean) {
+        isHistogramEnabled.set(enabled)
+        reconfigureOutputs(sessionIncludesRaw, isPeakingEnabled.get())
+    }
+
+    fun setManualExposure(iso: Int?, shutterNs: Long?) {
+        manualIsoOverride = iso?.coerceIn(isoRange.lower, isoRange.upper)
+        manualShutterOverrideNs = shutterNs?.coerceIn(exposureTimeRange.lower, exposureTimeRange.upper)
+        if (!isCapturing.get()) {
+            submitAutoPreviewRequest()
+        }
+    }
 
     private fun getPeakingExecutor(): ExecutorService {
         val current = peakingExecutor
@@ -650,6 +668,10 @@ class Camera2BracketingManager(private val context: Context) {
             }
         }
 
+        // Always auto-select highest native 4:3 YUV_420_888 size (~12.5MP on 0.6x/1x, ~16MP on 3x)
+        // and largest lossless RAW_SENSOR size automatically.
+        captureSize = defaultCaptureSize
+        isHiResEnabled = false
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             val maxResMap = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP_MAXIMUM_RESOLUTION)
             val maxYuv = maxResMap?.getOutputSizes(ImageFormat.YUV_420_888)
@@ -663,129 +685,6 @@ class Camera2BracketingManager(private val context: Context) {
             }
         }
 
-        // Build 3 native 4:3 resolution tiers (12/24/50MP on 50MP sensors, 16/32/64MP on 64MP sensors)
-        // defaulting to MID (24MP / 32MP) whenever available.
-        val defYuvSizes = streamMap?.getOutputSizes(ImageFormat.YUV_420_888)?.toList().orEmpty()
-        val defRawMax = streamMap?.getOutputSizes(ImageFormat.RAW_SENSOR)
-            ?.maxByOrNull { it.width.toLong() * it.height.toLong() }
-        val maxResMapTier = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP_MAXIMUM_RESOLUTION)
-        } else {
-            null
-        }
-        val mrYuvSizes = maxResMapTier?.getOutputSizes(ImageFormat.YUV_420_888)?.toList().orEmpty()
-        val mrRawMax = maxResMapTier?.getOutputSizes(ImageFormat.RAW_SENSOR)
-            ?.maxByOrNull { it.width.toLong() * it.height.toLong() }
-
-        val stdMp = ((defaultCaptureSize.width.toLong() * defaultCaptureSize.height.toLong()) / 1_000_000.0).roundToInt()
-        val stdOpt = LensResolutionOption(
-            tier = ResolutionTier.STANDARD,
-            yuvSize = defaultCaptureSize,
-            targetOutputSize = defaultCaptureSize,
-            rawSize = defRawMax,
-            isMaxResPixelMode = false,
-            requiresDownsample = false,
-            megapixels = stdMp.coerceAtLeast(1),
-            available = true
-        )
-
-        val mr43 = mrYuvSizes.filter { s ->
-            val r = s.width.toDouble() / max(1, s.height).toDouble()
-            abs(r - (4.0 / 3.0)) < 0.06
-        }.ifEmpty { mrYuvSizes }
-        val maxCandidate = mr43.maxByOrNull { it.width.toLong() * it.height.toLong() }
-        val hasMaxRes = maxCandidate != null &&
-            maxCandidate.width.toLong() * maxCandidate.height.toLong() >
-            defaultCaptureSize.width.toLong() * defaultCaptureSize.height.toLong() * 3 / 2
-        val maxMp = if (hasMaxRes && maxCandidate != null) {
-            ((maxCandidate.width.toLong() * maxCandidate.height.toLong()) / 1_000_000.0).roundToInt()
-        } else {
-            if (stdMp >= 15) 64 else 50
-        }
-
-        val maxOpt = LensResolutionOption(
-            tier = ResolutionTier.MAX,
-            yuvSize = if (hasMaxRes && maxCandidate != null) maxCandidate else defaultCaptureSize,
-            targetOutputSize = if (hasMaxRes && maxCandidate != null) maxCandidate else defaultCaptureSize,
-            rawSize = if (hasMaxRes) mrRawMax else null,
-            isMaxResPixelMode = hasMaxRes,
-            requiresDownsample = false,
-            megapixels = maxMp,
-            available = hasMaxRes
-        )
-
-        val midTargetMp = if (stdMp >= 15 || maxMp >= 60) 32 else 24
-        val midTargetSize = if (midTargetMp == 32) Size(6528, 4896) else Size(5632, 4224)
-        val midTargetPx = midTargetMp * 1_000_000.0
-        val nativeDefMid = defYuvSizes.filter { s ->
-            val px = s.width.toDouble() * s.height.toDouble()
-            val r = s.width.toDouble() / max(1, s.height).toDouble()
-            abs(r - (4.0 / 3.0)) < 0.06 && abs(px - midTargetPx) / midTargetPx <= 0.15
-        }.maxByOrNull { it.width.toLong() * it.height.toLong() }
-        val nativeMrMid = mrYuvSizes.filter { s ->
-            val px = s.width.toDouble() * s.height.toDouble()
-            val r = s.width.toDouble() / max(1, s.height).toDouble()
-            abs(r - (4.0 / 3.0)) < 0.06 && abs(px - midTargetPx) / midTargetPx <= 0.15
-        }.maxByOrNull { it.width.toLong() * it.height.toLong() }
-
-        val midOpt = when {
-            nativeDefMid != null -> LensResolutionOption(
-                tier = ResolutionTier.MID,
-                yuvSize = nativeDefMid,
-                targetOutputSize = nativeDefMid,
-                rawSize = defRawMax,
-                isMaxResPixelMode = false,
-                requiresDownsample = false,
-                megapixels = midTargetMp,
-                available = true
-            )
-            nativeMrMid != null -> LensResolutionOption(
-                tier = ResolutionTier.MID,
-                yuvSize = nativeMrMid,
-                targetOutputSize = nativeMrMid,
-                rawSize = mrRawMax,
-                isMaxResPixelMode = true,
-                requiresDownsample = false,
-                megapixels = midTargetMp,
-                available = true
-            )
-            hasMaxRes && maxCandidate != null -> LensResolutionOption(
-                tier = ResolutionTier.MID,
-                yuvSize = maxCandidate,
-                targetOutputSize = midTargetSize,
-                rawSize = mrRawMax,
-                isMaxResPixelMode = true,
-                requiresDownsample = true,
-                megapixels = midTargetMp,
-                available = true
-            )
-            else -> LensResolutionOption(
-                tier = ResolutionTier.MID,
-                yuvSize = defaultCaptureSize,
-                targetOutputSize = defaultCaptureSize,
-                rawSize = defRawMax,
-                isMaxResPixelMode = false,
-                requiresDownsample = false,
-                megapixels = midTargetMp,
-                available = false
-            )
-        }
-
-        resolutionOptions = listOf(stdOpt, midOpt, maxOpt)
-        val remembered = selectedTierByLensKey[module.selectionKey]
-        val defaultTier = when {
-            remembered != null && resolutionOptions.any { it.tier == remembered && it.available } -> remembered
-            midOpt.available -> ResolutionTier.MID
-            else -> ResolutionTier.STANDARD
-        }
-        val chosenOpt = resolutionOptions.firstOrNull { it.tier == defaultTier } ?: stdOpt
-        activeResolutionOption = chosenOpt
-        captureSize = chosenOpt.yuvSize
-        isHiResEnabled = chosenOpt.isMaxResPixelMode
-        if (chosenOpt.rawSize != null) {
-            rawSize = chosenOpt.rawSize
-        }
-
         calibrationInfo = CalibrationManager.inspectCharacteristics(chars, supportsLensShadingMap)
         sensorOrientation = chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
         cameraIntrinsics = imuTracker.deriveIntrinsics(chars, captureSize)
@@ -794,7 +693,7 @@ class Camera2BracketingManager(private val context: Context) {
             CAM_DISCOVERY_TAG,
             "Active module [${module.label}] profile=${activeSensorProfile.summaryCompact} " +
                 "ois=$supportsOis distHQ=$supportsDistortionHq abHQ=$supportsAberrationHq " +
-                "hiRes=$supportsHiResMode:$hiResSize capture=$captureSize raw=$supportsRaw:$rawSize"
+                "capture=$captureSize raw=$supportsRaw:$rawSize"
         )
     }
 
@@ -1012,7 +911,10 @@ class Camera2BracketingManager(private val context: Context) {
             }
             sessionIncludesRaw = attachRaw
 
-            if (enablePeakingOutput) {
+            val wantAnalysis = enablePeakingOutput || isHistogramEnabled.get()
+            val sessionPreviewSurf = previewSurf
+            val sessionPeakingSurf: Surface?
+            if (wantAnalysis) {
                 val pReader = ImageReader.newInstance(
                     peakingSize.width,
                     peakingSize.height,
@@ -1022,28 +924,33 @@ class Camera2BracketingManager(private val context: Context) {
                     setOnImageAvailableListener(::handlePeakingImageAvailable, backgroundHandler)
                 }
                 peakingImageReader = pReader
+                sessionPeakingSurf = pReader.surface
                 outputSurfaces.add(pReader.surface)
             } else {
+                sessionPeakingSurf = null
                 peakingCallback?.invoke(null)
             }
-            sessionIncludesPeaking = enablePeakingOutput
+            sessionIncludesPeaking = wantAnalysis
 
             val stateCallback = object : CameraCaptureSession.StateCallback() {
                 override fun onConfigured(session: CameraCaptureSession) {
-                    if (cameraDevice == null) {
-                        session.close()
+                    // Guard against stale async onConfigured firing after a newer startPreview()
+                    // already released the old Surface (fixes crash from 01.00.06 latest_crash.txt).
+                    if (cameraDevice == null || previewSurface !== sessionPreviewSurf) {
+                        runCatching { session.close() }
                         return
                     }
                     captureSession = session
-                    submitAutoPreviewRequest()
+                    submitAutoPreviewRequest(session, sessionPreviewSurf, sessionPeakingSurf)
                     Log.i(
                         CAM_DISCOVERY_TAG,
                         "Session configured (id=$cameraId phys=${activePhysicalId ?: "-"} " +
-                            "preview=$previewSize yuv=$captureSize raw=$attachRaw peak=$enablePeakingOutput:$peakingSize)"
+                            "preview=$previewSize yuv=$captureSize raw=$attachRaw analysis=$wantAnalysis:$peakingSize)"
                     )
                 }
 
                 override fun onConfigureFailed(session: CameraCaptureSession) {
+                    if (previewSurface !== sessionPreviewSurf) return
                     Log.e(CAM_DISCOVERY_TAG, "Session configure failed (raw=$attachRaw, peak=$enablePeakingOutput)")
                     if (attachRaw) {
                         // Safe per-lens RAW fallback
@@ -1095,7 +1002,8 @@ class Camera2BracketingManager(private val context: Context) {
 
     fun reconfigureOutputs(enableRawOutput: Boolean, enablePeakingOutput: Boolean) {
         val wantRaw = enableRawOutput && supportsRaw && rawSize != null
-        if (wantRaw == sessionIncludesRaw && enablePeakingOutput == sessionIncludesPeaking && captureSession != null) {
+        val wantAnalysis = enablePeakingOutput || isHistogramEnabled.get()
+        if (wantRaw == sessionIncludesRaw && wantAnalysis == sessionIncludesPeaking && captureSession != null) {
             return
         }
         val surface = activeSurfaceTexture ?: return
@@ -1169,28 +1077,24 @@ class Camera2BracketingManager(private val context: Context) {
         stopBackgroundThread()
     }
 
-    fun setResolutionTier(tier: ResolutionTier, onNotice: ((String) -> Unit)? = null) {
-        if (isCapturing.get()) return
-        val opt = resolutionOptions.firstOrNull { it.tier == tier && it.available } ?: return
-        activeModule?.let { selectedTierByLensKey[it.selectionKey] = tier }
-        activeResolutionOption = opt
-        captureSize = opt.yuvSize
-        isHiResEnabled = opt.isMaxResPixelMode
-        val fallbackRaw = activeModule?.defaultRawMax
-        if (opt.isMaxResPixelMode && sessionIncludesRaw && opt.rawSize == null) {
-            rawSize = fallbackRaw
-            onNotice?.invoke("Max-res RAW unavailable on ${activeModule?.label ?: "lens"} — using default RAW/YUV")
-        } else if (opt.rawSize != null) {
-            rawSize = opt.rawSize
+    private fun applyPreviewExposureMode(builder: CaptureRequest.Builder) {
+        val mIso = manualIsoOverride
+        val mShut = manualShutterOverrideNs
+        if (supportsManualControl && (mIso != null || mShut != null)) {
+            val baseExp = latestPreviewResult?.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: DEFAULT_EXPOSURE_NS
+            val baseIso = latestPreviewResult?.get(CaptureResult.SENSOR_SENSITIVITY) ?: DEFAULT_ISO
+            builder.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
+            builder.set(
+                CaptureRequest.SENSOR_EXPOSURE_TIME,
+                (mShut ?: baseExp).coerceIn(exposureTimeRange.lower, exposureTimeRange.upper)
+            )
+            builder.set(
+                CaptureRequest.SENSOR_SENSITIVITY,
+                (mIso ?: baseIso).coerceIn(isoRange.lower, isoRange.upper)
+            )
+        } else {
+            builder.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
         }
-        val surface = activeSurfaceTexture ?: return
-        if (cameraDevice != null) {
-            startPreview(surface, sessionIncludesRaw && rawSize != null, isPeakingEnabled.get())
-        }
-    }
-
-    fun setHiResEnabled(enabled: Boolean) {
-        setResolutionTier(if (enabled) ResolutionTier.MAX else ResolutionTier.STANDARD)
     }
 
     private fun applySensorProfileToRequest(
@@ -1284,17 +1188,17 @@ class Camera2BracketingManager(private val context: Context) {
         try {
             val request = camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
                 addTarget(surface)
-                if (sessionIncludesPeaking && isPeakingEnabled.get()) {
+                if (sessionIncludesPeaking && (isPeakingEnabled.get() || isHistogramEnabled.get())) {
                     peakingImageReader?.surface?.let(::addTarget)
                 }
                 set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
                 set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF)
                 set(CaptureRequest.LENS_FOCUS_DISTANCE, clamped)
-                set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
+                applyPreviewExposureMode(this)
                 set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO)
             }.build()
             session.setRepeatingRequest(request, previewCaptureCallback, backgroundHandler)
-        } catch (e: CameraAccessException) {
+        } catch (e: Exception) {
             Log.e(TAG, "previewFocusDistance failed", e)
         }
     }
@@ -1394,22 +1298,30 @@ class Camera2BracketingManager(private val context: Context) {
         }
     }
 
-    private fun submitAutoPreviewRequest() {
+    private fun submitAutoPreviewRequest(
+        targetSession: CameraCaptureSession? = captureSession,
+        targetPreviewSurface: Surface? = previewSurface,
+        targetAnalysisSurface: Surface? = peakingImageReader?.surface
+    ) {
         val camera = cameraDevice ?: return
-        val session = captureSession ?: return
-        val surface = previewSurface ?: return
+        val session = targetSession ?: return
+        val surface = targetPreviewSurface ?: return
         try {
             val request = camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
                 addTarget(surface)
-                if (sessionIncludesPeaking && isPeakingEnabled.get()) {
-                    peakingImageReader?.surface?.let(::addTarget)
+                if (sessionIncludesPeaking && targetAnalysisSurface != null && targetAnalysisSurface.isValid) {
+                    addTarget(targetAnalysisSurface)
                 }
                 set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
                 set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
-                set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
+                applyPreviewExposureMode(this)
                 set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO)
             }.build()
             session.setRepeatingRequest(request, previewCaptureCallback, backgroundHandler)
+        } catch (e: IllegalArgumentException) {
+            Log.w(TAG, "Skipped preview request on stale/unconfigured surface: ${e.message}")
+        } catch (e: IllegalStateException) {
+            Log.w(TAG, "Skipped preview request on closed session: ${e.message}")
         } catch (e: CameraAccessException) {
             Log.e(TAG, "Failed to start repeating preview request", e)
         }
@@ -1422,6 +1334,13 @@ class Camera2BracketingManager(private val context: Context) {
             result: TotalCaptureResult
         ) {
             latestPreviewResult = result
+            val nowMs = SystemClock.elapsedRealtime()
+            if (telemetryCallback != null && nowMs - lastTelemetryEmitMs >= 100L) {
+                lastTelemetryEmitMs = nowMs
+                val exp = result.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: DEFAULT_EXPOSURE_NS
+                val iso = result.get(CaptureResult.SENSOR_SENSITIVITY) ?: DEFAULT_ISO
+                telemetryCallback?.invoke(exp, iso)
+            }
             val deferred = lensSettledDeferred
             if (deferred != null && !deferred.isCompleted) {
                 val lensState = result.get(CaptureResult.LENS_STATE)
@@ -1453,23 +1372,66 @@ class Camera2BracketingManager(private val context: Context) {
 
     private fun handlePeakingImageAvailable(reader: ImageReader) {
         val image = reader.acquireLatestImage() ?: return
-        if (!isPeakingEnabled.get() || isCapturing.get() || !peakingBusy.compareAndSet(false, true)) {
+        val doPeak = isPeakingEnabled.get()
+        val doHist = isHistogramEnabled.get() && histogramCallback != null
+        if ((!doPeak && !doHist) || isCapturing.get() || !peakingBusy.compareAndSet(false, true)) {
             image.close()
             return
         }
         val orient = sensorOrientation
         getPeakingExecutor().execute {
             try {
-                val bmp = peakingProcessor.process(image, orient)
-                if (isPeakingEnabled.get() && !isCapturing.get()) {
-                    peakingCallback?.invoke(bmp)
+                if (doHist) {
+                    val now = SystemClock.elapsedRealtime()
+                    if (now - lastHistogramEmitMs >= 100L) {
+                        lastHistogramEmitMs = now
+                        computeHistogram32(image)
+                        histogramCallback?.invoke(histogramBins.copyOf())
+                    }
+                }
+                if (doPeak) {
+                    val bmp = peakingProcessor.process(image, orient)
+                    if (isPeakingEnabled.get() && !isCapturing.get()) {
+                        peakingCallback?.invoke(bmp)
+                    }
                 }
             } catch (e: Exception) {
-                Log.w(TAG, "Focus peaking analysis skipped", e)
+                Log.w(TAG, "Focus peaking/histogram analysis skipped", e)
             } finally {
                 runCatching { image.close() }
                 peakingBusy.set(false)
             }
+        }
+    }
+
+    private fun computeHistogram32(image: Image) {
+        histogramCounts.fill(0)
+        val plane = image.planes[0]
+        val buf = plane.buffer
+        val w = image.width
+        val h = image.height
+        val rowStride = plane.rowStride
+        val pixelStride = plane.pixelStride
+        var maxCount = 1
+        var y = 0
+        while (y < h) {
+            val rowOff = y * rowStride
+            var x = 0
+            while (x < w) {
+                val idx = rowOff + x * pixelStride
+                if (idx < buf.limit()) {
+                    val luma = buf.get(idx).toInt() and 0xFF
+                    val bin = luma ushr 3 // 0..31
+                    val c = ++histogramCounts[bin]
+                    if (c > maxCount) maxCount = c
+                }
+                x += 8
+            }
+            y += 8
+        }
+        val inv = 1f / maxCount.toFloat()
+        for (i in 0 until 32) {
+            histogramBins[i] = histogramCounts[i] * inv
         }
     }
 
@@ -1577,7 +1539,7 @@ class Camera2BracketingManager(private val context: Context) {
         activeSessionRawDir = if (useRaw) sessionRawDir else null
         activeSavedRawFiles.clear()
         activeYuvFrames.clear()
-        val useDirectYuv = deviceTier.isHighMemDevice && !(activeResolutionOption?.isMaxResPixelMode ?: isHiResEnabled)
+        val useDirectYuv = deviceTier.isHighMemDevice
         captureYuvDirect.set(useDirectYuv)
         activeImuSamples.clear()
         activeShakeScores.clear()
@@ -2082,16 +2044,16 @@ class Camera2BracketingManager(private val context: Context) {
 
     private fun readLockedParams(): LockedCameraParams {
         val result = latestPreviewResult
-        var exp = (result?.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: DEFAULT_EXPOSURE_NS)
+        var exp = (manualShutterOverrideNs ?: result?.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: DEFAULT_EXPOSURE_NS)
             .coerceIn(exposureTimeRange.lower, exposureTimeRange.upper)
-        var iso = (result?.get(CaptureResult.SENSOR_SENSITIVITY) ?: DEFAULT_ISO)
+        var iso = (manualIsoOverride ?: result?.get(CaptureResult.SENSOR_SENSITIVITY) ?: DEFAULT_ISO)
             .coerceIn(isoRange.lower, isoRange.upper)
         val boost = (result?.get(CaptureResult.CONTROL_POST_RAW_SENSITIVITY_BOOST) ?: 100)
 
         // Snap shutter >= 10ms to nearest 1/100s (10,000,000 ns) multiple for 50Hz AC flicker immunity
-        // and adjust ISO proportionally (clamped to hardware isoRange).
+        // ONLY when shutter is Auto (manual shutter overrides explicitly).
         val flickerPeriodNs = 10_000_000L
-        if (exp >= flickerPeriodNs && supportsAntibanding50Hz) {
+        if (manualShutterOverrideNs == null && exp >= flickerPeriodNs && supportsAntibanding50Hz) {
             val snappedExp = ((exp + flickerPeriodNs / 2L) / flickerPeriodNs) * flickerPeriodNs
             val clampedSnapped = snappedExp.coerceIn(exposureTimeRange.lower, exposureTimeRange.upper)
             val ratio = exp.toDouble() / max(1L, clampedSnapped).toDouble()

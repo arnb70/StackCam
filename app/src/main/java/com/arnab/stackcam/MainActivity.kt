@@ -15,6 +15,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -33,6 +34,8 @@ class MainActivity : ComponentActivity() {
     private var activeSurfaceTexture: SurfaceTexture? = null
     private var peakingBitmap by mutableStateOf<Bitmap?>(null)
     private var peakingTick by mutableIntStateOf(0)
+    private var histogramBins by mutableStateOf(FloatArray(32))
+    private var rollDegrees by mutableFloatStateOf(0f)
 
     private val cameraPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -54,29 +57,24 @@ class MainActivity : ComponentActivity() {
                 peakingTick++
             }
         }
+        cameraManager.setHistogramCallback { bins ->
+            runOnUiThread {
+                histogramBins = bins
+            }
+        }
+        cameraManager.setTelemetryCallback { shutterNs, iso ->
+            runOnUiThread {
+                viewModel.updateLiveTelemetry(shutterNs, iso)
+            }
+        }
+        cameraManager.setRollAngleCallback { deg ->
+            runOnUiThread {
+                rollDegrees = deg
+            }
+        }
+
         val nativeReady = NativeStacker.ensureLoaded()
-        viewModel.syncHardwareCapabilities(
-            minFocusDistance = cameraManager.minFocusDistance,
-            supportsManualControl = cameraManager.supportsManualControl,
-            supportsRaw = cameraManager.supportsRaw,
-            nativeEngineReady = nativeReady,
-            calibrationInfo = cameraManager.calibrationInfo,
-            imuSensorStatus = cameraManager.imuSensorDescription,
-            availableModules = cameraManager.availableModules,
-            selectedModuleId = cameraManager.activeModule?.selectionKey,
-            activeCameraLabel = cameraManager.activeModule?.label.orEmpty(),
-            isFixedFocusLens = cameraManager.activeModule?.isFixedFocus ?: (cameraManager.minFocusDistance <= 0f),
-            sensorProfile = cameraManager.activeSensorProfile,
-            supportsHiResMode = cameraManager.supportsHiResMode,
-            isHiResEnabled = cameraManager.isHiResEnabled,
-            hiResLabel = cameraManager.hiResSize?.let { "${it.width}×${it.height}" },
-            resolutionOptions = cameraManager.resolutionOptions,
-            selectedResolutionTier = cameraManager.activeResolutionOption?.tier
-                ?: com.arnab.stackcam.camera.ResolutionTier.STANDARD,
-            lensFocalLengthMm = cameraManager.activeModule?.focalLengthMm ?: 6.9f,
-            lensAperture = cameraManager.lensAperture,
-            sensorDiagMm = cameraManager.sensorDiagMm
-        )
+        syncCapabilities(resetRange = false)
 
         hasCameraPermission = isCameraPermissionGranted()
         if (!hasCameraPermission) {
@@ -85,7 +83,7 @@ class MainActivity : ComponentActivity() {
 
         setContent {
             val uiState by viewModel.uiState.collectAsState()
-            StackCamTheme {
+            StackCamTheme(palette = uiState.selectedPalette) {
                 if (uiState.showSessionViewer) {
                     SessionViewerScreen(
                         sessions = uiState.sessions,
@@ -109,14 +107,14 @@ class MainActivity : ComponentActivity() {
                         previewSize = cameraManager.previewSize,
                         peakingBitmap = peakingBitmap,
                         peakingTick = peakingTick,
+                        histogramBins = histogramBins,
+                        rollDegrees = rollDegrees,
                         onRequestCameraPermission = {
                             cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
                         },
                         onSurfaceAvailable = { surface ->
                             activeSurfaceTexture = surface
-                            if (hasCameraPermission) {
-                                openCameraAndStartPreview()
-                            }
+                            if (hasCameraPermission) openCameraAndStartPreview()
                         },
                         onSurfaceDestroyed = {
                             activeSurfaceTexture = null
@@ -132,40 +130,20 @@ class MainActivity : ComponentActivity() {
                                 module = module,
                                 enableRawOutput = viewModel.uiState.value.isRawEnabled,
                                 enablePeakingOutput = viewModel.uiState.value.isFocusPeakingEnabled,
-                                onNotice = { msg ->
-                                    runOnUiThread { viewModel.showTransientInfo(msg) }
-                                },
-                                onSwitched = { switched ->
-                                    runOnUiThread {
-                                        viewModel.syncHardwareCapabilities(
-                                            minFocusDistance = cameraManager.minFocusDistance,
-                                            supportsManualControl = cameraManager.supportsManualControl,
-                                            supportsRaw = cameraManager.supportsRaw,
-                                            nativeEngineReady = NativeStacker.ensureLoaded(),
-                                            calibrationInfo = cameraManager.calibrationInfo,
-                                            imuSensorStatus = cameraManager.imuSensorDescription,
-                                            availableModules = cameraManager.availableModules,
-                                            selectedModuleId = switched.selectionKey,
-                                            activeCameraLabel = switched.label,
-                                            isFixedFocusLens = switched.isFixedFocus,
-                                            resetFocusRange = true,
-                                            sensorProfile = cameraManager.activeSensorProfile,
-                                            supportsHiResMode = cameraManager.supportsHiResMode,
-                                            isHiResEnabled = cameraManager.isHiResEnabled,
-                                            hiResLabel = cameraManager.hiResSize?.let { "${it.width}×${it.height}" },
-                                            resolutionOptions = cameraManager.resolutionOptions,
-                                            selectedResolutionTier = cameraManager.activeResolutionOption?.tier
-                                                ?: com.arnab.stackcam.camera.ResolutionTier.STANDARD,
-                                            lensFocalLengthMm = switched.focalLengthMm,
-                                            lensAperture = cameraManager.lensAperture,
-                                            sensorDiagMm = cameraManager.sensorDiagMm
-                                        )
-                                    }
+                                onNotice = { msg -> runOnUiThread { viewModel.showTransientInfo(msg) } },
+                                onSwitched = {
+                                    runOnUiThread { syncCapabilities(resetRange = true) }
                                 }
                             )
                         },
-                        onSelectResolutionTier = { tier -> viewModel.selectResolutionTier(cameraManager, tier) },
-                        onToggleHiRes = { viewModel.toggleHiRes(cameraManager) },
+                        onSelectPalette = viewModel::selectPalette,
+                        onToggleExposureControl = viewModel::toggleExposureControl,
+                        onManualIsoChange = { iso -> viewModel.setManualIso(cameraManager, iso) },
+                        onManualShutterChange = { ns -> viewModel.setManualShutterNs(cameraManager, ns) },
+                        onToggleGrid = viewModel::setShowGrid,
+                        onToggleHorizon = viewModel::setShowHorizon,
+                        onToggleHistogram = { show -> viewModel.setShowHistogram(cameraManager, show) },
+                        onDrawerCollapsedChange = viewModel::setDrawerCollapsed,
                         onOpenCalibrationDialog = { viewModel.setShowCalibrationDialog(true) },
                         onDismissCalibrationDialog = { viewModel.setShowCalibrationDialog(false) },
                         onCaptureDarkFrame = { viewModel.captureMasterDarkFrame(cameraManager) },
@@ -188,12 +166,9 @@ class MainActivity : ComponentActivity() {
                         onDismissLowStorageWarning = viewModel::dismissLowStorageWarning,
                         onOpenSessionViewer = viewModel::openSessionViewer,
                         onTapToFocus = { x, y ->
-                            val step = viewModel.uiState.value.rangePickerStep
-                            if (step != RangePickerStep.OFF) {
+                            if (viewModel.uiState.value.rangePickerStep != RangePickerStep.OFF) {
                                 cameraManager.focusAtPoint(x, y) { lockedDiopter ->
-                                    runOnUiThread {
-                                        viewModel.onRangePointLocked(lockedDiopter)
-                                    }
+                                    runOnUiThread { viewModel.onRangePointLocked(lockedDiopter) }
                                 }
                             } else {
                                 cameraManager.focusAtPoint(x, y)
@@ -204,6 +179,31 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
+    }
+
+    private fun syncCapabilities(resetRange: Boolean) {
+        val active = cameraManager.activeModule
+        viewModel.syncHardwareCapabilities(
+            minFocusDistance = cameraManager.minFocusDistance,
+            supportsManualControl = cameraManager.supportsManualControl,
+            supportsRaw = cameraManager.supportsRaw,
+            nativeEngineReady = NativeStacker.ensureLoaded(),
+            calibrationInfo = cameraManager.calibrationInfo,
+            imuSensorStatus = cameraManager.imuSensorDescription,
+            availableModules = cameraManager.availableModules,
+            selectedModuleId = active?.selectionKey,
+            activeCameraLabel = active?.label.orEmpty(),
+            isFixedFocusLens = active?.isFixedFocus ?: (cameraManager.minFocusDistance <= 0f),
+            resetFocusRange = resetRange,
+            sensorProfile = cameraManager.activeSensorProfile,
+            lensFocalLengthMm = active?.focalLengthMm ?: 6.9f,
+            lensAperture = cameraManager.lensAperture,
+            sensorDiagMm = cameraManager.sensorDiagMm,
+            minIso = cameraManager.isoRange.lower,
+            maxIso = cameraManager.isoRange.upper,
+            minShutterNs = cameraManager.exposureTimeRange.lower,
+            maxShutterNs = cameraManager.exposureTimeRange.upper
+        )
     }
 
     override fun onResume() {
@@ -246,20 +246,14 @@ class MainActivity : ComponentActivity() {
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
         } else {
-            Intent(Intent.ACTION_VIEW).apply {
-                type = "image/*"
-            }
+            Intent(Intent.ACTION_VIEW).apply { type = "image/*" }
         }
         runCatching { startActivity(intent) }
-            .onFailure {
-                Toast.makeText(this, "No gallery app found to open image", Toast.LENGTH_SHORT).show()
-            }
+            .onFailure { Toast.makeText(this, "No gallery app found to open image", Toast.LENGTH_SHORT).show() }
     }
 
     private fun isCameraPermissionGranted(): Boolean {
-        return ContextCompat.checkSelfPermission(
-            this,
-            Manifest.permission.CAMERA
-        ) == PackageManager.PERMISSION_GRANTED
+        return ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) ==
+            PackageManager.PERMISSION_GRANTED
     }
 }

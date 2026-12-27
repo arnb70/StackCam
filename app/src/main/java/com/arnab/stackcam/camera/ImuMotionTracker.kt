@@ -59,10 +59,36 @@ class ImuMotionTracker(context: Context) : SensorEventListener {
 
     private val lock = Any()
     private val sampleBuffer = ArrayDeque<ImuSample>(MAX_BUFFER_SAMPLES)
+    private val orientationAngles = FloatArray(3)
     @Volatile
     private var latestAngularSpeed = 0f
     @Volatile
     private var isTracking = false
+    @Volatile
+    var onRollDegreesChanged: ((Float) -> Unit)? = null
+    @Volatile
+    private var smoothedRollDeg = 0f
+    private var lastRollEmitMs = 0L
+
+    private var isHorizonListening = false
+
+    fun startHorizonListener() {
+        if (isHorizonListening || rotationSensor == null) return
+        isHorizonListening = true
+        if (!isTracking) {
+            runCatching {
+                sensorManager.registerListener(this, rotationSensor, SensorManager.SENSOR_DELAY_UI)
+            }
+        }
+    }
+
+    fun stopHorizonListener() {
+        if (!isHorizonListening) return
+        isHorizonListening = false
+        if (!isTracking) {
+            sensorManager.unregisterListener(this)
+        }
+    }
 
     fun start() {
         if (isTracking) return
@@ -103,16 +129,28 @@ class ImuMotionTracker(context: Context) : SensorEventListener {
             Sensor.TYPE_ROTATION_VECTOR -> {
                 val rot9 = FloatArray(9)
                 SensorManager.getRotationMatrixFromVector(rot9, event.values)
-                val sample = ImuSample(
-                    timestampNanos = event.timestamp,
-                    rotationMatrix = rot9,
-                    angularSpeedRadPerSec = latestAngularSpeed
-                )
-                synchronized(lock) {
-                    if (sampleBuffer.size >= MAX_BUFFER_SAMPLES) {
-                        sampleBuffer.removeFirst()
+                if (onRollDegreesChanged != null) {
+                    SensorManager.getOrientation(rot9, orientationAngles)
+                    val rawRoll = Math.toDegrees(orientationAngles[2].toDouble()).toFloat()
+                    smoothedRollDeg = smoothedRollDeg * 0.75f + rawRoll * 0.25f
+                    val nowMs = SystemClock.elapsedRealtime()
+                    if (nowMs - lastRollEmitMs >= 33L) {
+                        lastRollEmitMs = nowMs
+                        onRollDegreesChanged?.invoke(smoothedRollDeg)
                     }
-                    sampleBuffer.addLast(sample)
+                }
+                if (isTracking) {
+                    val sample = ImuSample(
+                        timestampNanos = event.timestamp,
+                        rotationMatrix = rot9,
+                        angularSpeedRadPerSec = latestAngularSpeed
+                    )
+                    synchronized(lock) {
+                        if (sampleBuffer.size >= MAX_BUFFER_SAMPLES) {
+                            sampleBuffer.removeFirst()
+                        }
+                        sampleBuffer.addLast(sample)
+                    }
                 }
             }
         }

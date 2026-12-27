@@ -458,28 +458,38 @@ Java_com_arnab_stackcam_NativeStacker_alignAndFocusStack(
         refKeypoints.clear();
         LOGI("[FocusStack] align: %lld ms", elapsedMs(tAlign));
 
-        // 3. Noise-suppressed sharpness map + strictly normalized [0, 1] Laplacian pyramid blend
+        // 3. Dynamic pyramid depth + half-res adaptive flat-region confidence blending
         const auto tMerge = Clock::now();
         const size_t nFrames = frames.size();
-        constexpr int kPyramidLevels = 4;
 
-        // 3a. Compute winner-take-all index map from denoised + smoothed abs(Laplacian) scoreMap
-        cv::Mat bestIndex(refSize, CV_8U, cv::Scalar(static_cast<unsigned char>(bestRefIdx)));
-        cv::Mat bestScore(refSize, CV_32F, cv::Scalar(-1.0f));
+        int kPyramidLevels = 4;
+        while (kPyramidLevels < 6 &&
+               (std::min(refSize.width, refSize.height) >> kPyramidLevels) >= 64) {
+            ++kPyramidLevels;
+        }
+
+        // 3a. Half-resolution (0.5x) noise-suppressed sharpness maps
+        const cv::Size scoreSize(std::max(1, refSize.width / 2), std::max(1, refSize.height / 2));
+        std::vector<cv::Mat> scoreMaps(nFrames);
+        cv::Mat maxScore(scoreSize, CV_32F, cv::Scalar(-1.0f));
+        cv::Mat minScore(scoreSize, CV_32F, cv::Scalar(1e30f));
 
         for (size_t i = 0; i < nFrames; ++i) {
             const float motionW = hasShake ? computeMotionQualityWeight(shakeScores[i]) : 1.0f;
             const float sensorW = hasFrameWeights ? std::max(0.25f, frameWeights[i]) : 1.0f;
 
-            cv::Mat gray, lap, lapAbs, scoreMap;
+            cv::Mat gray, grayHalf, lap, lapAbs, scoreMap;
             cv::cvtColor(frames[i], gray, cv::COLOR_BGR2GRAY);
-            cv::GaussianBlur(gray, gray, cv::Size(5, 5), 1.5);
-            cv::Laplacian(gray, lap, CV_32F, 3);
+            cv::resize(gray, grayHalf, scoreSize, 0, 0, cv::INTER_AREA);
             gray.release();
+
+            cv::GaussianBlur(grayHalf, grayHalf, cv::Size(5, 5), 1.5);
+            cv::Laplacian(grayHalf, lap, CV_32F, 3);
+            grayHalf.release();
 
             lapAbs = cv::abs(lap);
             lap.release();
-            cv::GaussianBlur(lapAbs, scoreMap, cv::Size(15, 15), 3.0);
+            cv::GaussianBlur(lapAbs, scoreMap, cv::Size(21, 21), 5.0);
             lapAbs.release();
 
             const float prior = motionW * sensorW;
@@ -487,41 +497,136 @@ Java_com_arnab_stackcam_NativeStacker_alignAndFocusStack(
                 scoreMap *= prior;
             }
 
-            cv::Mat better;
-            cv::compare(scoreMap, bestScore, better, cv::CMP_GT);
-            scoreMap.copyTo(bestScore, better);
-            bestIndex.setTo(cv::Scalar(static_cast<unsigned char>(i)), better);
-            scoreMap.release();
-            better.release();
+            cv::max(maxScore, scoreMap, maxScore);
+            cv::min(minScore, scoreMap, minScore);
+            scoreMaps[i] = std::move(scoreMap);
         }
-        bestScore.release();
 
-        // Optional AI de-ghost mask: moving foreground strictly uses bestRefIdx.
+        // Estimate 90th-percentile scene sharpness on a fast strided sample for adaptive thresholds
+        std::vector<float> sampledScores;
+        constexpr int kSampleStep = 4;
+        sampledScores.reserve(
+            static_cast<size_t>((scoreSize.height / kSampleStep + 1) *
+                                (scoreSize.width / kSampleStep + 1))
+        );
+        for (int y = 0; y < scoreSize.height; y += kSampleStep) {
+            const float* row = maxScore.ptr<float>(y);
+            for (int x = 0; x < scoreSize.width; x += kSampleStep) {
+                sampledScores.push_back(row[x]);
+            }
+        }
+        float p90Score = 1.0f;
+        if (!sampledScores.empty()) {
+            const size_t p90Idx = std::min(
+                sampledScores.size() - 1,
+                static_cast<size_t>(sampledScores.size() * 0.90)
+            );
+            std::nth_element(
+                sampledScores.begin(),
+                sampledScores.begin() + static_cast<std::ptrdiff_t>(p90Idx),
+                sampledScores.end()
+            );
+            p90Score = sampledScores[p90Idx];
+        }
+        sampledScores.clear();
+
+        // Scene-adaptive noise floor, flat-contrast threshold, and softmax temperature
+        const float noiseFloor = std::max(1.0f, 0.08f * p90Score);
+        const float flatContrastThreshold = std::max(0.5f, 0.04f * p90Score);
+        const float softmaxTemp = std::max(0.5f, 0.10f * p90Score);
+        const float invTemp = 1.0f / softmaxTemp;
+        const float uniformWeight = 1.0f / static_cast<float>(nFrames);
+
+        LOGI("[FocusStack] pyrLevels=%d scoreSize=%dx%d p90=%.3f noiseFloor=%.3f flatThr=%.3f temp=%.3f",
+             kPyramidLevels, scoreSize.width, scoreSize.height,
+             p90Score, noiseFloor, flatContrastThreshold, softmaxTemp);
+
+        // Smooth edge-confidence gate in [0.0f, 1.0f]:
+        //   0.0 where maxScore < noiseFloor or (maxScore - minScore) < flatContrastThreshold
+        //   -> equal 1/nFrames averaging to suppress sensor noise / mottling on flat walls.
+        //   1.0 where clear real focus contrast exists -> soft exp((score - maxScore)/temp) weights.
+        cv::Mat contrast = maxScore - minScore;
+        minScore.release();
+
+        cv::Mat magGate = (maxScore - noiseFloor) * (1.0f / std::max(noiseFloor, 1e-4f));
+        cv::min(cv::max(magGate, 0.0f), 1.0f, magGate);
+
+        cv::Mat diffGate = (contrast - flatContrastThreshold) *
+                           (1.0f / std::max(flatContrastThreshold, 1e-4f));
+        contrast.release();
+        cv::min(cv::max(diffGate, 0.0f), 1.0f, diffGate);
+
+        cv::Mat edgeConfidence = magGate.mul(diffGate);
+        magGate.release();
+        diffGate.release();
+
+        // 3b. Soft confidence weights at 0.5x resolution
+        std::vector<cv::Mat> rawWeightsHalf(nFrames);
+        cv::Mat rawSumHalf(scoreSize, CV_32F, cv::Scalar(0.0f));
+        for (size_t i = 0; i < nFrames; ++i) {
+            cv::Mat shifted = (scoreMaps[i] - maxScore) * invTemp;
+            scoreMaps[i].release();
+            cv::max(shifted, -30.0f, shifted);  // avoid underflow/denormals
+            cv::Mat conf;
+            cv::exp(shifted, conf);
+            shifted.release();
+            rawSumHalf += conf;
+            rawWeightsHalf[i] = std::move(conf);
+        }
+        scoreMaps.clear();
+        maxScore.release();
+
+        cv::Mat invRawSumHalf;
+        cv::divide(1.0f, rawSumHalf + 1e-6f, invRawSumHalf);
+        rawSumHalf.release();
+
+        // Optional AI de-ghost mask loaded once at full resolution (1.0 = moving foreground)
+        cv::Mat movingMaskF;
         if (!deghostMaskPath.empty()) {
             cv::Mat maskGray = cv::imread(deghostMaskPath, cv::IMREAD_GRAYSCALE);
             if (!maskGray.empty()) {
-                cv::Mat maskResized, movingMask;
+                cv::Mat maskResized;
                 cv::resize(maskGray, maskResized, refSize, 0, 0, cv::INTER_LINEAR);
-                cv::threshold(maskResized, movingMask, 127, 255, cv::THRESH_BINARY);
-                bestIndex.setTo(cv::Scalar(static_cast<unsigned char>(bestRefIdx)), movingMask);
-                LOGI("[FocusStack] Applied AI de-ghost mask (%s) -> bestRef=%zu",
+                maskGray.release();
+                maskResized.convertTo(movingMaskF, CV_32F, 1.0 / 255.0);
+                maskResized.release();
+                LOGI("[FocusStack] Loaded AI de-ghost mask (%s) -> bestRef=%zu",
                      deghostMaskPath.c_str(), bestRefIdx);
             }
         }
 
-        // 3b. Soften each frame's binary mask (21x21, sigma=5.0) and normalize across all frames
+        // Blend flat-region uniform prior with soft edge confidence, smooth at 0.5x (21x21, sigma=5.0),
+        // upsample to refSize, apply optional de-ghost override, and accumulate base weightSum.
         std::vector<cv::Mat> baseMasks(nFrames);
         cv::Mat weightSum(refSize, CV_32F, cv::Scalar(0.0f));
+        cv::Mat flatWeight = (1.0f - edgeConfidence) * uniformWeight;
+
         for (size_t i = 0; i < nFrames; ++i) {
-            cv::Mat binary = (bestIndex == static_cast<unsigned char>(i));
-            cv::Mat mask;
-            binary.convertTo(mask, CV_32F, 1.0 / 255.0);
-            binary.release();
-            cv::GaussianBlur(mask, mask, cv::Size(21, 21), 5.0);
-            weightSum += mask;
-            baseMasks[i] = std::move(mask);
+            cv::Mat edgeWeight = rawWeightsHalf[i].mul(invRawSumHalf);
+            rawWeightsHalf[i].release();
+
+            cv::Mat halfMask = flatWeight + edgeConfidence.mul(edgeWeight);
+            edgeWeight.release();
+
+            cv::GaussianBlur(halfMask, halfMask, cv::Size(21, 21), 5.0);
+
+            cv::Mat fullMask;
+            cv::resize(halfMask, fullMask, refSize, 0, 0, cv::INTER_LINEAR);
+            halfMask.release();
+
+            if (!movingMaskF.empty()) {
+                const float refVal = (i == bestRefIdx) ? 1.0f : 0.0f;
+                fullMask = fullMask.mul(1.0f - movingMaskF) + movingMaskF * refVal;
+            }
+
+            weightSum += fullMask;
+            baseMasks[i] = std::move(fullMask);
         }
-        bestIndex.release();
+        rawWeightsHalf.clear();
+        invRawSumHalf.release();
+        edgeConfidence.release();
+        flatWeight.release();
+        movingMaskF.release();
 
         cv::Mat denomBase = weightSum + 1e-6f;
         weightSum.release();
@@ -590,7 +695,7 @@ Java_com_arnab_stackcam_NativeStacker_alignAndFocusStack(
         cv::Mat outputU8;
         result.convertTo(outputU8, CV_8UC3, 255.0);
         result.release();
-        LOGI("[FocusStack] merge (normalized [0,1] %d-level Laplacian pyramid): %lld ms",
+        LOGI("[FocusStack] merge (adaptive [0,1] %d-level Laplacian pyramid): %lld ms",
              kPyramidLevels, elapsedMs(tMerge));
 
         const auto tSave = Clock::now();

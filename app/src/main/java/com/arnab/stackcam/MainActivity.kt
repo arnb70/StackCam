@@ -20,6 +20,8 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.core.content.ContextCompat
+import com.arnab.stackcam.ai.FocusAutoMode
+import com.arnab.stackcam.ai.SubjectFocusDetector
 import com.arnab.stackcam.camera.Camera2BracketingManager
 import com.arnab.stackcam.ui.SessionViewerScreen
 import com.arnab.stackcam.ui.StackCamScreen
@@ -29,6 +31,7 @@ class MainActivity : ComponentActivity() {
 
     private val viewModel: StackCamViewModel by viewModels()
     private lateinit var cameraManager: Camera2BracketingManager
+    private lateinit var subjectDetector: SubjectFocusDetector
 
     private var hasCameraPermission by mutableStateOf(false)
     private var activeSurfaceTexture: SurfaceTexture? = null
@@ -51,6 +54,7 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
 
         cameraManager = Camera2BracketingManager(this)
+        subjectDetector = SubjectFocusDetector()
         cameraManager.setFocusPeakingCallback { bmp ->
             runOnUiThread {
                 peakingBitmap = bmp
@@ -150,12 +154,31 @@ class MainActivity : ComponentActivity() {
                         onCaptureDarkFrame = { viewModel.captureMasterDarkFrame(cameraManager) },
                         onToggleDarkFrameSubtraction = viewModel::setUseDarkFrameSubtraction,
                         onNearDiopterChange = { diopter ->
+                            viewModel.switchToManualFromDrag()
                             viewModel.setNearDiopter(diopter)
                             cameraManager.previewFocusDistance(diopter)
                         },
                         onFarDiopterChange = { diopter ->
+                            viewModel.switchToManualFromDrag()
                             viewModel.setFarDiopter(diopter)
                             cameraManager.previewFocusDistance(diopter)
+                        },
+                        onFocusAutoModeChange = { mode ->
+                            subjectDetector.clearLock()
+                            viewModel.setFocusAutoMode(mode)
+                        },
+                        onLockSubject = { subject ->
+                            subjectDetector.lockOnSubject(subject)
+                            viewModel.onSubjectsDetected(viewModel.uiState.value.detectedSubjects, subject)
+                            cameraManager.focusAtPoint(subject.centerPoint.x, subject.centerPoint.y) { d ->
+                                runOnUiThread { viewModel.applyAutoSpanFromMeasuredDiopter(d) }
+                            }
+                        },
+                        onAnalyzePreviewFrame = { bmp ->
+                            val mode = viewModel.uiState.value.focusAutoMode
+                            subjectDetector.processFrameAsync(bmp, mode) { list, primary ->
+                                runOnUiThread { viewModel.onSubjectsDetected(list, primary) }
+                            }
                         },
                         onFocusFrameCountChange = viewModel::setFocusFrameCount,
                         onHdrEnabledChange = viewModel::setHdrEnabled,
@@ -167,12 +190,21 @@ class MainActivity : ComponentActivity() {
                         onDismissLowStorageWarning = viewModel::dismissLowStorageWarning,
                         onOpenSessionViewer = viewModel::openSessionViewer,
                         onTapToFocus = { x, y ->
+                            val mode = viewModel.uiState.value.focusAutoMode
                             if (viewModel.uiState.value.rangePickerStep != RangePickerStep.OFF) {
                                 cameraManager.focusAtPoint(x, y) { lockedDiopter ->
                                     runOnUiThread { viewModel.onRangePointLocked(lockedDiopter) }
                                 }
+                            } else if (mode == FocusAutoMode.ALL_IN_FOCUS) {
+                                cameraManager.focusAtPoint(x, y) { lockedDiopter ->
+                                    runOnUiThread { viewModel.onForegroundAnchorTapped(x, y, lockedDiopter) }
+                                }
                             } else {
-                                cameraManager.focusAtPoint(x, y)
+                                cameraManager.focusAtPoint(x, y) { lockedDiopter ->
+                                    if (mode != FocusAutoMode.MANUAL) {
+                                        runOnUiThread { viewModel.applyAutoSpanFromMeasuredDiopter(lockedDiopter) }
+                                    }
+                                }
                             }
                         },
                         onTransientConsumed = viewModel::clearTransientState
@@ -214,6 +246,11 @@ class MainActivity : ComponentActivity() {
         if (hasCameraPermission && activeSurfaceTexture != null) {
             openCameraAndStartPreview()
         }
+    }
+
+    override fun onDestroy() {
+        subjectDetector.close()
+        super.onDestroy()
     }
 
     override fun onPause() {

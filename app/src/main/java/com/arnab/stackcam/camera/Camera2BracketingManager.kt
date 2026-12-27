@@ -1356,6 +1356,30 @@ class Camera2BracketingManager(private val context: Context) {
         }
     }
 
+    /**
+     * Runs a fast one-shot AF probe at normalized portrait coordinates ([normX], [normY])
+     * and returns the locked `LENS_FOCUS_DISTANCE` in diopters (or current preview reading on timeout).
+     * Reuses [focusAtPoint] so Flash/Torch and manual exposure overrides remain untouched.
+     */
+    suspend fun probeDiopterAt(
+        normX: Float,
+        normY: Float,
+        timeoutMs: Long = 300L
+    ): Float {
+        if (isCapturing.get() || minFocusDistance <= 0f) {
+            return latestPreviewResult?.get(CaptureResult.LENS_FOCUS_DISTANCE) ?: 0f
+        }
+        val deferred = CompletableDeferred<Float>()
+        withContext(Dispatchers.Main) {
+            focusAtPoint(normX, normY) { d ->
+                if (!deferred.isCompleted) deferred.complete(d)
+            }
+        }
+        val measured = withTimeoutOrNull(timeoutMs) { deferred.await() }
+        return (measured ?: latestPreviewResult?.get(CaptureResult.LENS_FOCUS_DISTANCE) ?: 0f)
+            .coerceIn(0f, minFocusDistance)
+    }
+
     private fun submitAutoPreviewRequest(
         targetSession: CameraCaptureSession? = captureSession,
         targetPreviewSurface: Surface? = previewSurface,

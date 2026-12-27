@@ -29,8 +29,8 @@ android {
         applicationId = "com.arnab.stackcam"
         minSdk = 26
         targetSdk = 35
-        versionCode = 17
-        versionName = "01.00.10"
+        versionCode = 18
+        versionName = "01.00.11"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
@@ -200,6 +200,11 @@ dependencies {
 
     // LiteRT in Google Play services (CompiledModel API, GPU + CPU fallback; no legacy GPU delegate / NNAPI)
     implementation("com.google.android.gms:play-services-litert:17.0.0")
+
+    // 100% bundled offline on-device ML Kit models (zero Play Services dynamic downloads)
+    implementation("com.google.mlkit:segmentation-selfie:16.0.0-beta6")
+    implementation("com.google.mlkit:face-detection:16.1.7")
+    implementation("com.google.mlkit:object-detection:17.0.2")
 
     debugImplementation("androidx.compose.ui:ui-tooling")
 }

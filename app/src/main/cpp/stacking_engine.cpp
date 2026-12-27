@@ -783,6 +783,23 @@ Java_com_arnab_stackcam_NativeStacker_alignAndFocusStack(
         // Standard low-RAM mode: dump aligned planes (JPEG q95) sequentially right after alignment
         // so frames can be freed aggressively during Laplacian pyramid folding.
         // High-mem mode keeps frames resident in RAM and writes planes in parallel after merged.jpg.
+        // Standard low-RAM mode: apply photometric gain matching [0.90, 1.10] before saving planes
+        // AND before pyramid blending so both merged.jpg and refocusable planes match identically.
+        const int pMxEarly = std::clamp(static_cast<int>(refSize.width * alignRoiMargin), 0, refSize.width / 3);
+        const int pMyEarly = std::clamp(static_cast<int>(refSize.height * alignRoiMargin), 0, refSize.height / 3);
+        const cv::Rect photoRoiEarly(pMxEarly, pMyEarly, refSize.width - 2 * pMxEarly, refSize.height - 2 * pMyEarly);
+        const cv::Scalar refMeanEarly = cv::mean(frames[bestRefIdx](photoRoiEarly));
+        for (size_t i = 0; i < nFrames; ++i) {
+            if (i == bestRefIdx) continue;
+            const cv::Scalar fMean = cv::mean(frames[i](photoRoiEarly));
+            const double gb = (fMean[0] > 1.0) ? std::clamp(refMeanEarly[0] / fMean[0], 0.90, 1.10) : 1.0;
+            const double gg = (fMean[1] > 1.0) ? std::clamp(refMeanEarly[1] / fMean[1], 0.90, 1.10) : 1.0;
+            const double gr = (fMean[2] > 1.0) ? std::clamp(refMeanEarly[2] / fMean[2], 0.90, 1.10) : 1.0;
+            if (std::abs(gb - 1.0) > 0.005 || std::abs(gg - 1.0) > 0.005 || std::abs(gr - 1.0) > 0.005) {
+                cv::multiply(frames[i], cv::Scalar(gb, gg, gr), frames[i]);
+            }
+        }
+
         long long seqDumpMs = 0;
         if (!highMemMode && !sessionPlanesDir.empty()) {
             const auto tDump = Clock::now();
@@ -1092,32 +1109,13 @@ Java_com_arnab_stackcam_NativeStacker_alignAndFocusStack(
         baseMasks.clear();
         denomBase.release();
 
-        // 4. Photometric gain/color matching inside central valid ROI (clamped to [0.92, 1.08])
-        //    to eliminate residual indoor flicker or exposure drift across frames.
-        const int pMx = std::clamp(static_cast<int>(refSize.width * alignRoiMargin), 0, refSize.width / 3);
-        const int pMy = std::clamp(static_cast<int>(refSize.height * alignRoiMargin), 0, refSize.height / 3);
-        const cv::Rect photoRoi(pMx, pMy, refSize.width - 2 * pMx, refSize.height - 2 * pMy);
-        const cv::Scalar refMean = cv::mean(frames[bestRefIdx](photoRoi));
-        std::vector<cv::Scalar> frameGains(nFrames, cv::Scalar(1.0, 1.0, 1.0));
-        for (size_t i = 0; i < nFrames; ++i) {
-            if (i == bestRefIdx) continue;
-            const cv::Scalar fMean = cv::mean(frames[i](photoRoi));
-            double gb = (fMean[0] > 1.0) ? std::clamp(refMean[0] / fMean[0], 0.92, 1.08) : 1.0;
-            double gg = (fMean[1] > 1.0) ? std::clamp(refMean[1] / fMean[1], 0.92, 1.08) : 1.0;
-            double gr = (fMean[2] > 1.0) ? std::clamp(refMean[2] / fMean[2], 0.92, 1.08) : 1.0;
-            frameGains[i] = cv::Scalar(gb, gg, gr);
-        }
-
-        // 5. Normalize all frames to [0.0f, 1.0f], apply photometric gain, build safe Laplacian pyramids,
-        //    re-normalize maskPyr[lvl] /= (sumAtLevel + 1e-6f) at every level, and blend.
+        // 4. Normalize all frames to [0.0f, 1.0f] (photometric gain already applied uniformly to frames[]),
+        //    build safe Laplacian pyramids, re-normalize maskPyr[lvl] at every level, and blend.
         std::vector<cv::Mat> blendedPyr(static_cast<size_t>(kPyramidLevels));
         cv::Mat frameFScratch;
         cv::Mat normMaskLvlScratch;
         for (size_t i = 0; i < nFrames; ++i) {
             frames[i].convertTo(frameFScratch, CV_32FC3, 1.0 / 255.0);
-            if (i != bestRefIdx) {
-                cv::multiply(frameFScratch, frameGains[i], frameFScratch);
-            }
             if (!highMemMode) {
                 frames[i].release();
             }
@@ -1498,6 +1496,23 @@ Java_com_arnab_stackcam_NativeStacker_alignAndFocusStackYuv(
         const cv::Size activeRefSize = blendSize;
 
         // Dump planes sequentially on Standard RAM before merge
+        // Standard low-RAM mode: apply photometric gain matching [0.90, 1.10] before saving planes
+        // AND before pyramid blending so both merged.jpg and refocusable planes match identically.
+        const int pMxEarly = std::clamp(static_cast<int>(refSize.width * alignRoiMargin), 0, refSize.width / 3);
+        const int pMyEarly = std::clamp(static_cast<int>(refSize.height * alignRoiMargin), 0, refSize.height / 3);
+        const cv::Rect photoRoiEarly(pMxEarly, pMyEarly, refSize.width - 2 * pMxEarly, refSize.height - 2 * pMyEarly);
+        const cv::Scalar refMeanEarly = cv::mean(frames[bestRefIdx](photoRoiEarly));
+        for (size_t i = 0; i < nFrames; ++i) {
+            if (i == bestRefIdx) continue;
+            const cv::Scalar fMean = cv::mean(frames[i](photoRoiEarly));
+            const double gb = (fMean[0] > 1.0) ? std::clamp(refMeanEarly[0] / fMean[0], 0.90, 1.10) : 1.0;
+            const double gg = (fMean[1] > 1.0) ? std::clamp(refMeanEarly[1] / fMean[1], 0.90, 1.10) : 1.0;
+            const double gr = (fMean[2] > 1.0) ? std::clamp(refMeanEarly[2] / fMean[2], 0.90, 1.10) : 1.0;
+            if (std::abs(gb - 1.0) > 0.005 || std::abs(gg - 1.0) > 0.005 || std::abs(gr - 1.0) > 0.005) {
+                cv::multiply(frames[i], cv::Scalar(gb, gg, gr), frames[i]);
+            }
+        }
+
         long long seqDumpMs = 0;
         if (!highMemMode && !sessionPlanesDir.empty()) {
             const auto tDump = Clock::now();
@@ -1660,27 +1675,27 @@ Java_com_arnab_stackcam_NativeStacker_alignAndFocusStackYuv(
             }
         }
 
-        // Photometric gain/color matching in central valid ROI [0.92, 1.08]
+        // Photometric gain/color matching in central valid ROI [0.90, 1.10] applied directly to frames[]
+        // BEFORE pyramid blending and saving planes/plane_XX.jpg so refocus scrubbing has zero drift.
         const int pMx = std::clamp(static_cast<int>(activeRefSize.width * alignRoiMargin), 0, activeRefSize.width / 3);
         const int pMy = std::clamp(static_cast<int>(activeRefSize.height * alignRoiMargin), 0, activeRefSize.height / 3);
         const cv::Rect photoRoi(pMx, pMy, activeRefSize.width - 2 * pMx, activeRefSize.height - 2 * pMy);
         const cv::Scalar refMean = cv::mean(frames[bestRefIdx](photoRoi));
-        std::vector<cv::Scalar> gains(nFrames, cv::Scalar(1.0, 1.0, 1.0));
         for (size_t i = 0; i < nFrames; ++i) {
             if (i == bestRefIdx) continue;
             const cv::Scalar fm = cv::mean(frames[i](photoRoi));
-            gains[i] = cv::Scalar(
-                (fm[0] > 1.0) ? std::clamp(refMean[0] / fm[0], 0.92, 1.08) : 1.0,
-                (fm[1] > 1.0) ? std::clamp(refMean[1] / fm[1], 0.92, 1.08) : 1.0,
-                (fm[2] > 1.0) ? std::clamp(refMean[2] / fm[2], 0.92, 1.08) : 1.0
-            );
+            const double gb = (fm[0] > 1.0) ? std::clamp(refMean[0] / fm[0], 0.90, 1.10) : 1.0;
+            const double gg = (fm[1] > 1.0) ? std::clamp(refMean[1] / fm[1], 0.90, 1.10) : 1.0;
+            const double gr = (fm[2] > 1.0) ? std::clamp(refMean[2] / fm[2], 0.90, 1.10) : 1.0;
+            if (std::abs(gb - 1.0) > 0.005 || std::abs(gg - 1.0) > 0.005 || std::abs(gr - 1.0) > 0.005) {
+                cv::multiply(frames[i], cv::Scalar(gb, gg, gr), frames[i]);
+            }
         }
 
         std::vector<cv::Mat> blendedPyr(static_cast<size_t>(kPyramidLevels));
         cv::Mat frameFS, normMS;
         for (size_t i = 0; i < nFrames; ++i) {
             frames[i].convertTo(frameFS, CV_32FC3, 1.0 / 255.0);
-            if (i != bestRefIdx) cv::multiply(frameFS, gains[i], frameFS);
             if (!highMemMode) frames[i].release();
             std::vector<cv::Mat> lapPyr = buildLaplacianPyramidSafe(frameFS, kPyramidLevels);
             for (int lvl = 0; lvl < kPyramidLevels; ++lvl) {

@@ -1478,13 +1478,21 @@ class Camera2BracketingManager(private val context: Context) {
             result: TotalCaptureResult
         ) {
             val timestamp = result.get(CaptureResult.SENSOR_TIMESTAMP) ?: return
-            // Record exact IMU sample for this exposure frame when captured in a burst.
+            val actualExpNs = result.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: DEFAULT_EXPOSURE_NS
+            val actualIso = result.get(CaptureResult.SENSOR_SENSITIVITY) ?: DEFAULT_ISO
+            val actualBoost = result.get(CaptureResult.CONTROL_POST_RAW_SENSITIVITY_BOOST) ?: 100
+            val actualFocusD = result.get(CaptureResult.LENS_FOCUS_DISTANCE) ?: 0f
+            // Record exact IMU sample & log actual exposure/ISO for 0%-drift verification.
             if (isCapturing.get()) {
+                Log.i(
+                    TAG,
+                    "FrameResult ts=$timestamp focus=${String.format(Locale.US, "%.2f", actualFocusD)}D " +
+                        "exp=${actualExpNs}ns iso=$actualIso boost=$actualBoost"
+                )
                 val nowNanos = SystemClock.elapsedRealtimeNanos()
                 val sampleTs = if (isSensorTimestampRealtime()) timestamp else nowNanos
                 val sample = imuTracker.snapshotAt(sampleTs)
-                val expNs = result.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: DEFAULT_EXPOSURE_NS
-                val peak = imuTracker.peakAngularSpeed(sampleTs - expNs, sampleTs)
+                val peak = imuTracker.peakAngularSpeed(sampleTs - actualExpNs, sampleTs)
                 synchronized(activeImuSamples) {
                     if (activeImuSamples.size < activeFrameTarget) {
                         activeImuSamples.add(sample)
@@ -1660,7 +1668,7 @@ class Camera2BracketingManager(private val context: Context) {
 
                 session.capture(
                     captureRequest,
-                    if (useRaw) rawMatchCaptureCallback else null,
+                    rawMatchCaptureCallback,
                     backgroundHandler
                 )
 
@@ -1730,11 +1738,11 @@ class Camera2BracketingManager(private val context: Context) {
                 val extraMetas = mutableListOf<FrameSensorMetadata>()
 
                 for ((eIdx, evOffset) in extraOffsets.withIndex()) {
-                    val (expNs, isoVal) = computeExposureAndIso(
-                        locked.exposureTimeNs,
-                        locked.iso,
-                        2.0.pow(evOffset.toDouble())
-                    )
+                    // Hybrid N+2: keep locked ISO, boost, and WB identical; vary ONLY shutter exposure time.
+                    val expNs = (locked.exposureTimeNs.toDouble() * 2.0.pow(evOffset.toDouble()))
+                        .roundToLong()
+                        .coerceIn(exposureTimeRange.lower, exposureTimeRange.upper)
+                    val isoVal = locked.iso
                     if (useRaw) {
                         val dngName = if (sessionRawDir != null) {
                             String.format(Locale.US, "raw_%02d.dng", safeCount + eIdx)
@@ -1765,17 +1773,21 @@ class Camera2BracketingManager(private val context: Context) {
                             }
                         }
                         set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
+                        set(CaptureRequest.CONTROL_SCENE_MODE, CaptureRequest.CONTROL_SCENE_MODE_DISABLED)
                         set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF)
                         set(CaptureRequest.LENS_FOCUS_DISTANCE, midDiopter)
                         set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
                         set(CaptureRequest.SENSOR_EXPOSURE_TIME, expNs)
                         set(CaptureRequest.SENSOR_SENSITIVITY, isoVal)
+                        if (cameraCharacteristics?.get(CameraCharacteristics.CONTROL_POST_RAW_SENSITIVITY_BOOST_RANGE) != null) {
+                            set(CaptureRequest.CONTROL_POST_RAW_SENSITIVITY_BOOST, locked.postRawSensitivityBoost)
+                        }
                         applyLockedWhiteBalance(this, locked)
                     }.build()
 
                     session.capture(
                         hdrRequest,
-                        if (useRaw) rawMatchCaptureCallback else null,
+                        rawMatchCaptureCallback,
                         backgroundHandler
                     )
 
@@ -2060,6 +2072,7 @@ class Camera2BracketingManager(private val context: Context) {
     private data class LockedCameraParams(
         val exposureTimeNs: Long,
         val iso: Int,
+        val postRawSensitivityBoost: Int,
         val focusDistance: Float,
         val colorCorrectionGains: RggbChannelVector?,
         val colorCorrectionTransform: ColorSpaceTransform?
@@ -2067,24 +2080,48 @@ class Camera2BracketingManager(private val context: Context) {
 
     private fun readLockedParams(): LockedCameraParams {
         val result = latestPreviewResult
-        val exp = (result?.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: DEFAULT_EXPOSURE_NS)
+        var exp = (result?.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: DEFAULT_EXPOSURE_NS)
             .coerceIn(exposureTimeRange.lower, exposureTimeRange.upper)
-        val iso = (result?.get(CaptureResult.SENSOR_SENSITIVITY) ?: DEFAULT_ISO)
+        var iso = (result?.get(CaptureResult.SENSOR_SENSITIVITY) ?: DEFAULT_ISO)
             .coerceIn(isoRange.lower, isoRange.upper)
+        val boost = (result?.get(CaptureResult.CONTROL_POST_RAW_SENSITIVITY_BOOST) ?: 100)
+
+        // Snap shutter >= 10ms to nearest 1/100s (10,000,000 ns) multiple for 50Hz AC flicker immunity
+        // and adjust ISO proportionally (clamped to hardware isoRange).
+        val flickerPeriodNs = 10_000_000L
+        if (exp >= flickerPeriodNs && supportsAntibanding50Hz) {
+            val snappedExp = ((exp + flickerPeriodNs / 2L) / flickerPeriodNs) * flickerPeriodNs
+            val clampedSnapped = snappedExp.coerceIn(exposureTimeRange.lower, exposureTimeRange.upper)
+            val ratio = exp.toDouble() / max(1L, clampedSnapped).toDouble()
+            val adjustedIso = (iso * ratio).roundToInt().coerceIn(isoRange.lower, isoRange.upper)
+            Log.i(TAG, "50Hz anti-flicker snap: exp ${exp}ns -> ${clampedSnapped}ns, iso $iso -> $adjustedIso, boost=$boost")
+            exp = clampedSnapped
+            iso = adjustedIso
+        }
+
         val focus = (result?.get(CaptureResult.LENS_FOCUS_DISTANCE) ?: 0f)
             .coerceIn(0f, minFocusDistance)
         val gains = result?.get(CaptureResult.COLOR_CORRECTION_GAINS)
         val transform = result?.get(CaptureResult.COLOR_CORRECTION_TRANSFORM)
-        return LockedCameraParams(exp, iso, focus, gains, transform)
+        return LockedCameraParams(exp, iso, boost, focus, gains, transform)
     }
 
     private fun applyLockedExposureAndWb(
         builder: CaptureRequest.Builder,
         locked: LockedCameraParams
     ) {
+        builder.set(CaptureRequest.CONTROL_SCENE_MODE, CaptureRequest.CONTROL_SCENE_MODE_DISABLED)
+        if (supportsAntibanding50Hz) {
+            builder.set(CaptureRequest.CONTROL_AE_ANTIBANDING_MODE, CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_50HZ)
+        } else if (supportsAntibandingAuto) {
+            builder.set(CaptureRequest.CONTROL_AE_ANTIBANDING_MODE, CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_AUTO)
+        }
         builder.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
         builder.set(CaptureRequest.SENSOR_EXPOSURE_TIME, locked.exposureTimeNs)
         builder.set(CaptureRequest.SENSOR_SENSITIVITY, locked.iso)
+        if (cameraCharacteristics?.get(CameraCharacteristics.CONTROL_POST_RAW_SENSITIVITY_BOOST_RANGE) != null) {
+            builder.set(CaptureRequest.CONTROL_POST_RAW_SENSITIVITY_BOOST, locked.postRawSensitivityBoost)
+        }
         applyLockedWhiteBalance(builder, locked)
     }
 
@@ -2092,16 +2129,16 @@ class Camera2BracketingManager(private val context: Context) {
         builder: CaptureRequest.Builder,
         locked: LockedCameraParams
     ) {
-        builder.set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_OFF)
-        if (locked.colorCorrectionGains != null) {
+        if (locked.colorCorrectionGains != null && locked.colorCorrectionTransform != null) {
+            builder.set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_OFF)
             builder.set(
                 CaptureRequest.COLOR_CORRECTION_MODE,
                 CaptureRequest.COLOR_CORRECTION_MODE_TRANSFORM_MATRIX
             )
             builder.set(CaptureRequest.COLOR_CORRECTION_GAINS, locked.colorCorrectionGains)
-            if (locked.colorCorrectionTransform != null) {
-                builder.set(CaptureRequest.COLOR_CORRECTION_TRANSFORM, locked.colorCorrectionTransform)
-            }
+            builder.set(CaptureRequest.COLOR_CORRECTION_TRANSFORM, locked.colorCorrectionTransform)
+        } else {
+            builder.set(CaptureRequest.CONTROL_AWB_LOCK, true)
         }
     }
 

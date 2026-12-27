@@ -210,108 +210,218 @@ cv::Mat applyImuHomographyWithGuard(
     return targetBgr;
 }
 
+struct AlignTransformResult {
+    cv::Mat matrix3x3;  // CV_64F 3x3 mapping curr (full-res) -> prev (full-res)
+    const char* method = "IDENTITY";
+    int inliers = 0;
+    double scale = 1.0;
+    double angleDeg = 0.0;
+    double tx = 0.0;
+    double ty = 0.0;
+    bool applied = false;
+};
+
+cv::Mat affine2x3To3x3(const cv::Mat& a2x3) {
+    cv::Mat m = cv::Mat::eye(3, 3, CV_64F);
+    a2x3.convertTo(m(cv::Rect(0, 0, 3, 2)), CV_64F);
+    return m;
+}
+
+bool checkAffineBounds(
+    const cv::Mat& m3x3,
+    const cv::Size& fullSize,
+    double minScale,
+    double maxScale,
+    double maxAngleDeg,
+    double maxShiftRatio,
+    double& outScale,
+    double& outAngleDeg,
+    double& outTx,
+    double& outTy
+) {
+    if (m3x3.empty() || m3x3.rows != 3 || m3x3.cols != 3) return false;
+    for (int r = 0; r < 2; ++r) {
+        for (int c = 0; c < 3; ++c) {
+            if (!std::isfinite(m3x3.at<double>(r, c))) return false;
+        }
+    }
+    const double a00 = m3x3.at<double>(0, 0);
+    const double a10 = m3x3.at<double>(1, 0);
+    outScale = std::hypot(a00, a10);
+    outAngleDeg = std::abs(std::atan2(a10, a00) * 180.0 / CV_PI);
+    outTx = m3x3.at<double>(0, 2);
+    outTy = m3x3.at<double>(1, 2);
+    const double shiftNorm = std::hypot(outTx, outTy);
+    const double maxShift = maxShiftRatio * std::min(fullSize.width, fullSize.height);
+    return outScale >= minScale && outScale <= maxScale &&
+           outAngleDeg <= maxAngleDeg && shiftNorm <= maxShift;
+}
+
 /**
- * Tight, bounded affine alignment (translation + small rotation + small focus-breathing scale).
- * Rejects extreme shifts (>6% of min dimension) so moving objects/screens never tear the image
- * or create giant BORDER_REPLICATE streaks.
+ * Computes a pairwise 3x3 affine transform mapping `currGraySmall` -> `prevGraySmall`,
+ * scaled to `fullSize` coordinates.
+ *
+ * Strategy:
+ *   1. Try ORB + estimateAffinePartial2D (RANSAC, reproj=3.0).
+ *   2. If ORB yields < 16 good matches/inliers or fails bounds, fall back to
+ *      cv::findTransformECC (MOTION_AFFINE, maxWidth=512, TermCriteria(COUNT|EPS, 40, 1e-4))
+ *      accepted strictly only if it passes the same bounds and lowers central-ROI MAD error.
  */
-cv::Mat alignFrameWithOrbBounded(
-    const cv::Mat& refGraySmall,
-    const std::vector<cv::KeyPoint>& refKeypoints,
-    const cv::Mat& refDescriptors,
-    const cv::Mat& targetBgr,
+AlignTransformResult alignPairTransform(
+    const cv::Mat& prevGraySmall,
+    const cv::Mat& currGraySmall,
+    const cv::Size& fullSize,
     double scaleFactor,
     const cv::Ptr<cv::ORB>& orb,
     const cv::Ptr<cv::BFMatcher>& matcher
 ) {
-    cv::Mat targetGray;
-    cv::cvtColor(targetBgr, targetGray, cv::COLOR_BGR2GRAY);
+    constexpr double kMinPairScale = 0.90;
+    constexpr double kMaxPairScale = 1.10;
+    constexpr double kMaxAngleDeg = 4.0;
+    constexpr double kMaxShiftRatio = 0.06;
+    constexpr int kMinOrbMatches = 16;
 
-    cv::Mat targetGraySmall;
-    if (scaleFactor < 0.999) {
-        cv::resize(targetGray, targetGraySmall, refGraySmall.size(), 0, 0, cv::INTER_AREA);
-    } else {
-        targetGraySmall = targetGray;
-    }
-    targetGray.release();
+    AlignTransformResult result;
+    result.matrix3x3 = cv::Mat::eye(3, 3, CV_64F);
 
-    std::vector<cv::KeyPoint> targetKeypoints;
-    cv::Mat targetDescriptors;
-    orb->detectAndCompute(targetGraySmall, cv::noArray(), targetKeypoints, targetDescriptors);
-    targetGraySmall.release();
+    // 1. Primary path: ORB + RANSAC partial affine
+    std::vector<cv::KeyPoint> prevKp, currKp;
+    cv::Mat prevDesc, currDesc;
+    orb->detectAndCompute(prevGraySmall, cv::noArray(), prevKp, prevDesc);
+    orb->detectAndCompute(currGraySmall, cv::noArray(), currKp, currDesc);
 
-    if (refDescriptors.empty() || targetDescriptors.empty() ||
-        refKeypoints.size() < 12 || targetKeypoints.size() < 12) {
-        return targetBgr.clone();
-    }
+    if (!prevDesc.empty() && !currDesc.empty() &&
+        prevKp.size() >= kMinOrbMatches && currKp.size() >= kMinOrbMatches) {
+        std::vector<std::vector<cv::DMatch>> knnMatches;
+        matcher->knnMatch(currDesc, prevDesc, knnMatches, 2);
 
-    std::vector<std::vector<cv::DMatch>> knnMatches;
-    matcher->knnMatch(targetDescriptors, refDescriptors, knnMatches, 2);
-    targetDescriptors.release();
+        std::vector<cv::Point2f> srcPts, dstPts;
+        srcPts.reserve(knnMatches.size());
+        dstPts.reserve(knnMatches.size());
 
-    std::vector<cv::Point2f> srcPts;
-    std::vector<cv::Point2f> dstPts;
-    srcPts.reserve(knnMatches.size());
-    dstPts.reserve(knnMatches.size());
+        constexpr float kLoweRatio = 0.72f;
+        for (const auto& pair : knnMatches) {
+            if (pair.size() == 2 && pair[0].distance < kLoweRatio * pair[1].distance) {
+                srcPts.push_back(currKp[pair[0].queryIdx].pt);
+                dstPts.push_back(prevKp[pair[0].trainIdx].pt);
+            }
+        }
 
-    constexpr float kLoweRatio = 0.72f;
-    for (const auto& pair : knnMatches) {
-        if (pair.size() == 2 && pair[0].distance < kLoweRatio * pair[1].distance) {
-            srcPts.push_back(targetKeypoints[pair[0].queryIdx].pt);
-            dstPts.push_back(refKeypoints[pair[0].trainIdx].pt);
+        if (srcPts.size() >= kMinOrbMatches) {
+            cv::Mat inlierMask;
+            cv::Mat affineSmall = cv::estimateAffinePartial2D(
+                srcPts, dstPts, inlierMask, cv::RANSAC, 3.0
+            );
+            const int inliers = inlierMask.empty() ? 0 : cv::countNonZero(inlierMask);
+            if (!affineSmall.empty() && inliers >= kMinOrbMatches) {
+                cv::Mat mFull = affine2x3To3x3(affineSmall);
+                if (scaleFactor < 0.999) {
+                    mFull.at<double>(0, 2) /= scaleFactor;
+                    mFull.at<double>(1, 2) /= scaleFactor;
+                }
+                double s = 1.0, ang = 0.0, tx = 0.0, ty = 0.0;
+                if (checkAffineBounds(mFull, fullSize, kMinPairScale, kMaxPairScale,
+                                      kMaxAngleDeg, kMaxShiftRatio, s, ang, tx, ty)) {
+                    result.matrix3x3 = mFull;
+                    result.method = "ORB";
+                    result.inliers = inliers;
+                    result.scale = s;
+                    result.angleDeg = ang;
+                    result.tx = tx;
+                    result.ty = ty;
+                    result.applied = true;
+                    prevDesc.release();
+                    currDesc.release();
+                    return result;
+                }
+            }
         }
     }
+    prevDesc.release();
+    currDesc.release();
+    prevKp.clear();
+    currKp.clear();
 
-    if (srcPts.size() < 16) {
-        LOGI("[Align] Skipped: only %zu good matches", srcPts.size());
-        return targetBgr.clone();
+    // 2. Fallback path: ECC (MOTION_AFFINE) on further downsampled grayscale (maxWidth = 512 px)
+    constexpr int kEccMaxWidth = 512;
+    const double eccRelScale = (prevGraySmall.cols > kEccMaxWidth)
+        ? static_cast<double>(kEccMaxWidth) / static_cast<double>(prevGraySmall.cols)
+        : 1.0;
+
+    cv::Mat prevEccU8, currEccU8, prevEccF, currEccF;
+    if (eccRelScale < 0.999) {
+        cv::resize(prevGraySmall, prevEccU8, cv::Size(), eccRelScale, eccRelScale, cv::INTER_AREA);
+        cv::resize(currGraySmall, currEccU8, prevEccU8.size(), 0, 0, cv::INTER_AREA);
+    } else {
+        prevEccU8 = prevGraySmall;
+        currEccU8 = currGraySmall;
+    }
+    prevEccU8.convertTo(prevEccF, CV_32F, 1.0 / 255.0);
+    currEccU8.convertTo(currEccF, CV_32F, 1.0 / 255.0);
+
+    try {
+        cv::Mat warpPrevToCurr = cv::Mat::eye(2, 3, CV_32F);
+        cv::TermCriteria criteria(
+            cv::TermCriteria::COUNT | cv::TermCriteria::EPS,
+            40,
+            1e-4
+        );
+        cv::findTransformECC(prevEccF, currEccF, warpPrevToCurr, cv::MOTION_AFFINE, criteria);
+
+        // Check central-ROI MAD improvement relative to identity
+        cv::Mat warpedCurrF;
+        cv::warpAffine(
+            currEccF, warpedCurrF, warpPrevToCurr, prevEccF.size(),
+            cv::INTER_LINEAR | cv::WARP_INVERSE_MAP, cv::BORDER_REPLICATE
+        );
+
+        const int mx = prevEccF.cols / 8;
+        const int my = prevEccF.rows / 8;
+        const cv::Rect roi(mx, my, prevEccF.cols - 2 * mx, prevEccF.rows - 2 * my);
+
+        cv::Mat diffId, diffEcc;
+        cv::absdiff(prevEccF(roi), currEccF(roi), diffId);
+        cv::absdiff(prevEccF(roi), warpedCurrF(roi), diffEcc);
+        const double errId = cv::mean(diffId)[0];
+        const double errEcc = cv::mean(diffEcc)[0];
+        warpedCurrF.release();
+
+        if (errEcc < errId * 0.99) {
+            // Invert prev->curr matrix to get curr->prev mapping
+            cv::Mat mPrevToCurr3 = affine2x3To3x3(warpPrevToCurr);
+            cv::Mat mEccCurrToPrev3;
+            cv::invert(mPrevToCurr3, mEccCurrToPrev3);
+
+            const double fullFromEccScale = scaleFactor * eccRelScale;
+            if (fullFromEccScale > 1e-6 && fullFromEccScale < 0.999) {
+                mEccCurrToPrev3.at<double>(0, 2) /= fullFromEccScale;
+                mEccCurrToPrev3.at<double>(1, 2) /= fullFromEccScale;
+            }
+
+            double s = 1.0, ang = 0.0, tx = 0.0, ty = 0.0;
+            if (checkAffineBounds(mEccCurrToPrev3, fullSize, kMinPairScale, kMaxPairScale,
+                                  kMaxAngleDeg, kMaxShiftRatio, s, ang, tx, ty)) {
+                result.matrix3x3 = mEccCurrToPrev3;
+                result.method = "ECC";
+                result.scale = s;
+                result.angleDeg = ang;
+                result.tx = tx;
+                result.ty = ty;
+                result.applied = true;
+            } else {
+                LOGI("[Align][ECC] Out of bounds: scale=%.3f angle=%.2fdeg shift=(%.1f,%.1f)",
+                     s, ang, tx, ty);
+            }
+        } else {
+            LOGI("[Align][ECC] Rejected (no MAD gain): %.4f -> %.4f", errId, errEcc);
+        }
+    } catch (const cv::Exception& e) {
+        LOGI("[Align][ECC] Did not converge: %s", e.what());
     }
 
-    cv::Mat inlierMask;
-    cv::Mat affineSmall = cv::estimateAffinePartial2D(srcPts, dstPts, inlierMask, cv::RANSAC, 3.0);
-    if (affineSmall.empty()) return targetBgr.clone();
-
-    const int inliers = inlierMask.empty() ? 0 : cv::countNonZero(inlierMask);
-    if (inliers < 16) {
-        LOGI("[Align] Skipped: too few inliers (%d)", inliers);
-        return targetBgr.clone();
-    }
-
-    const double a00 = affineSmall.at<double>(0, 0);
-    const double a10 = affineSmall.at<double>(1, 0);
-    const double estScale = std::hypot(a00, a10);
-    const double estAngleDeg = std::abs(std::atan2(a10, a00) * 180.0 / CV_PI);
-
-    cv::Mat affineFull = affineSmall.clone();
-    if (scaleFactor < 0.999) {
-        affineFull.at<double>(0, 2) /= scaleFactor;
-        affineFull.at<double>(1, 2) /= scaleFactor;
-    }
-
-    const double tx = affineFull.at<double>(0, 2);
-    const double ty = affineFull.at<double>(1, 2);
-    const double shiftNorm = std::hypot(tx, ty);
-    const double maxAllowedShift = 0.06 * std::min(targetBgr.cols, targetBgr.rows);
-
-    if (estScale < 0.92 || estScale > 1.08 || estAngleDeg > 4.0 || shiftNorm > maxAllowedShift) {
-        LOGI("[Align] Rejected wild transform: scale=%.3f angle=%.2fdeg shift=%.1fpx (max=%.1f)",
-             estScale, estAngleDeg, shiftNorm, maxAllowedShift);
-        return targetBgr.clone();
-    }
-
-    cv::Mat aligned;
-    cv::warpAffine(
-        targetBgr,
-        aligned,
-        affineFull,
-        targetBgr.size(),
-        cv::INTER_LINEAR,
-        cv::BORDER_REPLICATE
-    );
-
-    LOGI("[Align] Applied affine: inliers=%d scale=%.3f angle=%.2fdeg shift=(%.1f,%.1f)",
-         inliers, estScale, estAngleDeg, tx, ty);
-    return aligned;
+    prevEccF.release();
+    currEccF.release();
+    return result;
 }
 
 cv::Mat multiplyMask3C(const cv::Mat& img3F, const cv::Mat& mask1F) {
@@ -412,8 +522,11 @@ Java_com_arnab_stackcam_NativeStacker_alignAndFocusStack(
             }
         }
 
-        // 2. Bounded IMU pre-warp + bounded ORB affine alignment
+        // 2. Bounded IMU pre-warp + sequential (pairwise) focus-breathing alignment outward from refIdx
+        //    with ORB -> ECC fallback and SINGLE final cv::warpAffine per frame (no double-resampling).
         const auto tAlign = Clock::now();
+        const size_t nFrames = frames.size();
+
         constexpr int kMaxImuCheckWidth = 640;
         const double imuScale = (refSize.width > kMaxImuCheckWidth)
             ? static_cast<double>(kMaxImuCheckWidth) / static_cast<double>(refSize.width)
@@ -424,43 +537,122 @@ Java_com_arnab_stackcam_NativeStacker_alignAndFocusStack(
             ? static_cast<double>(kMaxAlignWidth) / static_cast<double>(refSize.width)
             : 1.0;
 
-        cv::Mat refGray;
-        cv::cvtColor(frames[refIdx], refGray, cv::COLOR_BGR2GRAY);
-        cv::Mat refGrayImu, refGraySmall;
-        cv::resize(refGray, refGrayImu, cv::Size(), imuScale, imuScale, cv::INTER_AREA);
-        if (scaleFactor < 0.999) {
-            cv::resize(refGray, refGraySmall, cv::Size(), scaleFactor, scaleFactor, cv::INTER_AREA);
-        } else {
-            refGraySmall = refGray;
+        if (hasImu) {
+            cv::Mat refGray, refGrayImu;
+            cv::cvtColor(frames[refIdx], refGray, cv::COLOR_BGR2GRAY);
+            cv::resize(refGray, refGrayImu, cv::Size(), imuScale, imuScale, cv::INTER_AREA);
+            refGray.release();
+            for (size_t i = 0; i < nFrames; ++i) {
+                if (i == refIdx) continue;
+                frames[i] = applyImuHomographyWithGuard(refGrayImu, imuScale, frames[i], &imuH[i * 9]);
+            }
+            refGrayImu.release();
         }
-        refGray.release();
+
+        // Helper lambda to grab downscaled grayscale frame on demand (low RAM)
+        auto makeGraySmall = [&](const cv::Mat& bgr) -> cv::Mat {
+            cv::Mat gray, small;
+            cv::cvtColor(bgr, gray, cv::COLOR_BGR2GRAY);
+            if (scaleFactor < 0.999) {
+                cv::resize(gray, small, cv::Size(), scaleFactor, scaleFactor, cv::INTER_AREA);
+                gray.release();
+                return small;
+            }
+            return gray;
+        };
 
         cv::Ptr<cv::ORB> orb = cv::ORB::create(1500);
         cv::Ptr<cv::BFMatcher> matcher = cv::BFMatcher::create(cv::NORM_HAMMING, false);
-        std::vector<cv::KeyPoint> refKeypoints;
-        cv::Mat refDescriptors;
-        orb->detectAndCompute(refGraySmall, cv::noArray(), refKeypoints, refDescriptors);
+        std::vector<cv::Mat> cumulativeAffine(nFrames);
+        cumulativeAffine[refIdx] = cv::Mat::eye(3, 3, CV_64F);
 
-        for (size_t i = 0; i < frames.size(); ++i) {
-            if (i == refIdx) continue;
-            cv::Mat stage = frames[i];
-            if (hasImu) {
-                stage = applyImuHomographyWithGuard(refGrayImu, imuScale, stage, &imuH[i * 9]);
-            }
-            frames[i] = alignFrameWithOrbBounded(
-                refGraySmall, refKeypoints, refDescriptors,
-                stage, scaleFactor, orb, matcher
+        // Forward chain: i = refIdx + 1 .. nFrames - 1 (align frame[i] -> frame[i - 1])
+        cv::Mat prevGraySmall = makeGraySmall(frames[refIdx]);
+        for (size_t i = refIdx + 1; i < nFrames; ++i) {
+            cv::Mat currGraySmall = makeGraySmall(frames[i]);
+            AlignTransformResult pair = alignPairTransform(
+                prevGraySmall, currGraySmall, refSize, scaleFactor, orb, matcher
             );
+            cumulativeAffine[i] = cumulativeAffine[i - 1] * pair.matrix3x3;
+            LOGI("[FocusAlign][FWD] frame[%zu]->[%zu] method=%s inliers=%d scale=%.4f angle=%.2fdeg shift=(%.1f,%.1f)",
+                 i, i - 1, pair.method, pair.inliers, pair.scale, pair.angleDeg, pair.tx, pair.ty);
+            prevGraySmall.release();
+            prevGraySmall = std::move(currGraySmall);
         }
-        refGrayImu.release();
-        refGraySmall.release();
-        refDescriptors.release();
-        refKeypoints.clear();
-        LOGI("[FocusStack] align: %lld ms", elapsedMs(tAlign));
+        prevGraySmall.release();
+
+        // Backward chain: i = refIdx - 1 .. 0 (align frame[i] -> frame[i + 1])
+        if (refIdx > 0) {
+            cv::Mat nextGraySmall = makeGraySmall(frames[refIdx]);
+            for (size_t step = refIdx; step-- > 0;) {
+                cv::Mat currGraySmall = makeGraySmall(frames[step]);
+                AlignTransformResult pair = alignPairTransform(
+                    nextGraySmall, currGraySmall, refSize, scaleFactor, orb, matcher
+                );
+                cumulativeAffine[step] = cumulativeAffine[step + 1] * pair.matrix3x3;
+                LOGI("[FocusAlign][BWD] frame[%zu]->[%zu] method=%s inliers=%d scale=%.4f angle=%.2fdeg shift=(%.1f,%.1f)",
+                     step, step + 1, pair.method, pair.inliers, pair.scale, pair.angleDeg, pair.tx, pair.ty);
+                nextGraySmall.release();
+                nextGraySmall = std::move(currGraySmall);
+            }
+            nextGraySmall.release();
+        }
+
+        // Single final cv::warpAffine per frame + track tightest valid inward border margin
+        int invalidMarginX = 0;
+        int invalidMarginY = 0;
+        for (size_t i = 0; i < nFrames; ++i) {
+            if (i == refIdx) continue;
+            double cumScale = 1.0, cumAngle = 0.0, cumTx = 0.0, cumTy = 0.0;
+            const bool cumValid = checkAffineBounds(
+                cumulativeAffine[i], refSize, 0.85, 1.15, 8.0, 0.12,
+                cumScale, cumAngle, cumTx, cumTy
+            );
+            if (!cumValid) {
+                LOGI("[FocusAlign] Cumulative frame[%zu] out of bounds (scale=%.3f angle=%.2fdeg shift=%.1f,%.1f) -> skipped",
+                     i, cumScale, cumAngle, cumTx, cumTy);
+                cumulativeAffine[i].release();
+                continue;
+            }
+
+            // Compute inward invalid border margin where outward BORDER_REPLICATE may occur
+            const cv::Mat& m = cumulativeAffine[i];
+            const double w = static_cast<double>(refSize.width - 1);
+            const double h = static_cast<double>(refSize.height - 1);
+            auto mapPt = [&](double x, double y) -> cv::Point2d {
+                return cv::Point2d(
+                    m.at<double>(0, 0) * x + m.at<double>(0, 1) * y + m.at<double>(0, 2),
+                    m.at<double>(1, 0) * x + m.at<double>(1, 1) * y + m.at<double>(1, 2)
+                );
+            };
+            const cv::Point2d tl = mapPt(0.0, 0.0);
+            const cv::Point2d tr = mapPt(w, 0.0);
+            const cv::Point2d bl = mapPt(0.0, h);
+            const cv::Point2d br = mapPt(w, h);
+            const double leftIn = std::max({0.0, tl.x, bl.x});
+            const double rightIn = std::max({0.0, w - tr.x, w - br.x});
+            const double topIn = std::max({0.0, tl.y, tr.y});
+            const double botIn = std::max({0.0, h - bl.y, h - br.y});
+            invalidMarginX = std::max(invalidMarginX, static_cast<int>(std::ceil(std::max(leftIn, rightIn))));
+            invalidMarginY = std::max(invalidMarginY, static_cast<int>(std::ceil(std::max(topIn, botIn))));
+
+            cv::Mat m2x3;
+            m(cv::Rect(0, 0, 3, 2)).convertTo(m2x3, CV_64F);
+            cv::Mat warped;
+            const int borderMode = (cumScale >= 1.0) ? cv::BORDER_REPLICATE : cv::BORDER_REFLECT_101;
+            cv::warpAffine(frames[i], warped, m2x3, refSize, cv::INTER_LINEAR, borderMode);
+            frames[i] = std::move(warped);
+            m2x3.release();
+            cumulativeAffine[i].release();
+        }
+        cumulativeAffine.clear();
+        invalidMarginX = std::min(invalidMarginX, refSize.width / 8);
+        invalidMarginY = std::min(invalidMarginY, refSize.height / 8);
+        LOGI("[FocusStack] align (sequential ORB+ECC ref=%zu, borderMargin=%d,%d): %lld ms",
+             refIdx, invalidMarginX, invalidMarginY, elapsedMs(tAlign));
 
         // 3. Dynamic pyramid depth + half-res adaptive flat-region confidence blending
         const auto tMerge = Clock::now();
-        const size_t nFrames = frames.size();
 
         int kPyramidLevels = 4;
         while (kPyramidLevels < 6 &&
@@ -470,6 +662,8 @@ Java_com_arnab_stackcam_NativeStacker_alignAndFocusStack(
 
         // 3a. Half-resolution (0.5x) noise-suppressed sharpness maps
         const cv::Size scoreSize(std::max(1, refSize.width / 2), std::max(1, refSize.height / 2));
+        const int halfMarginX = invalidMarginX / 2;
+        const int halfMarginY = invalidMarginY / 2;
         std::vector<cv::Mat> scoreMaps(nFrames);
         cv::Mat maxScore(scoreSize, CV_32F, cv::Scalar(-1.0f));
         cv::Mat minScore(scoreSize, CV_32F, cv::Scalar(1e30f));
@@ -495,6 +689,19 @@ Java_com_arnab_stackcam_NativeStacker_alignAndFocusStack(
             const float prior = motionW * sensorW;
             if (prior < 0.999f) {
                 scoreMap *= prior;
+            }
+
+            // Suppress Laplacian scores in warped border bands for non-reference frames
+            // so stretched edges never trigger the focus mask.
+            if (i != refIdx && (halfMarginX > 0 || halfMarginY > 0)) {
+                if (halfMarginY > 0) {
+                    scoreMap.rowRange(0, halfMarginY).setTo(0.0f);
+                    scoreMap.rowRange(scoreSize.height - halfMarginY, scoreSize.height).setTo(0.0f);
+                }
+                if (halfMarginX > 0) {
+                    scoreMap.colRange(0, halfMarginX).setTo(0.0f);
+                    scoreMap.colRange(scoreSize.width - halfMarginX, scoreSize.width).setTo(0.0f);
+                }
             }
 
             cv::max(maxScore, scoreMap, maxScore);
@@ -560,19 +767,43 @@ Java_com_arnab_stackcam_NativeStacker_alignAndFocusStack(
         magGate.release();
         diffGate.release();
 
-        // 3b. Soft confidence weights at 0.5x resolution
+        // 3b. Soft confidence weights at 0.5x resolution + halo-tightening erosion near strong edges
+        cv::Mat erodeKernel = cv::getStructuringElement(cv::MORPH_ELLIPSE, cv::Size(3, 3));
         std::vector<cv::Mat> rawWeightsHalf(nFrames);
         cv::Mat rawSumHalf(scoreSize, CV_32F, cv::Scalar(0.0f));
         for (size_t i = 0; i < nFrames; ++i) {
             cv::Mat shifted = (scoreMaps[i] - maxScore) * invTemp;
+            cv::Mat lowScoreNearEdge;
+            cv::compare(scoreMaps[i], maxScore * 0.70f, lowScoreNearEdge, cv::CMP_LT);
             scoreMaps[i].release();
-            cv::max(shifted, -30.0f, shifted);  // avoid underflow/denormals
+
+            cv::max(shifted, -30.0f, shifted);
             cv::Mat conf;
             cv::exp(shifted, conf);
             shifted.release();
+
+            // Gently shrink/erode low-score blurred silhouettes next to strong sharp edges
+            // so defocused halos cannot bleed outward across crisp object contours.
+            cv::Mat strongMask = (edgeConfidence > 0.65f);
+            cv::Mat suppressMask;
+            cv::bitwise_and(lowScoreNearEdge, strongMask, suppressMask);
+            lowScoreNearEdge.release();
+            strongMask.release();
+            if (cv::countNonZero(suppressMask) > 0) {
+                cv::Mat dilatedSuppress;
+                cv::dilate(suppressMask, dilatedSuppress, erodeKernel, cv::Point(-1, -1), 1);
+                cv::Mat suppressF;
+                dilatedSuppress.convertTo(suppressF, CV_32F, 1.0 / 255.0);
+                dilatedSuppress.release();
+                conf = conf.mul(1.0f - 0.65f * suppressF);
+                suppressF.release();
+            }
+            suppressMask.release();
+
             rawSumHalf += conf;
             rawWeightsHalf[i] = std::move(conf);
         }
+        erodeKernel.release();
         scoreMaps.clear();
         maxScore.release();
 
@@ -595,8 +826,10 @@ Java_com_arnab_stackcam_NativeStacker_alignAndFocusStack(
             }
         }
 
-        // Blend flat-region uniform prior with soft edge confidence, smooth at 0.5x (21x21, sigma=5.0),
-        // upsample to refSize, apply optional de-ghost override, and accumulate base weightSum.
+        // Edge-aware mask smoothing at 0.5x:
+        //   - Flat walls (edgeConfidence=0): wide GaussianBlur(21x21, sigma=5.0) over equal 1/nFrames weights.
+        //   - Sharp edges (edgeConfidence=1): bilateralFilter(d=9, sigmaColor=0.25, sigmaSpace=7.0)
+        //     to preserve crisp transitions without halo bleed.
         std::vector<cv::Mat> baseMasks(nFrames);
         cv::Mat weightSum(refSize, CV_32F, cv::Scalar(0.0f));
         cv::Mat flatWeight = (1.0f - edgeConfidence) * uniformWeight;
@@ -605,10 +838,18 @@ Java_com_arnab_stackcam_NativeStacker_alignAndFocusStack(
             cv::Mat edgeWeight = rawWeightsHalf[i].mul(invRawSumHalf);
             rawWeightsHalf[i].release();
 
-            cv::Mat halfMask = flatWeight + edgeConfidence.mul(edgeWeight);
+            cv::Mat rawHalfMask = flatWeight + edgeConfidence.mul(edgeWeight);
             edgeWeight.release();
 
-            cv::GaussianBlur(halfMask, halfMask, cv::Size(21, 21), 5.0);
+            cv::Mat gaussSmooth, bilateralSmooth;
+            cv::GaussianBlur(rawHalfMask, gaussSmooth, cv::Size(21, 21), 5.0);
+            cv::bilateralFilter(rawHalfMask, bilateralSmooth, 9, 0.25, 7.0);
+            rawHalfMask.release();
+
+            cv::Mat halfMask = gaussSmooth.mul(1.0f - edgeConfidence) +
+                               bilateralSmooth.mul(edgeConfidence);
+            gaussSmooth.release();
+            bilateralSmooth.release();
 
             cv::Mat fullMask;
             cv::resize(halfMask, fullMask, refSize, 0, 0, cv::INTER_LINEAR);

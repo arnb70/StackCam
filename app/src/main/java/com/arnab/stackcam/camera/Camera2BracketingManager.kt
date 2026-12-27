@@ -17,9 +17,12 @@ import android.hardware.camera2.CaptureResult
 import android.hardware.camera2.TotalCaptureResult
 import android.hardware.camera2.params.ColorSpaceTransform
 import android.hardware.camera2.params.MeteringRectangle
+import android.hardware.camera2.params.OutputConfiguration
 import android.hardware.camera2.params.RggbChannelVector
+import android.hardware.camera2.params.SessionConfiguration
 import android.media.Image
 import android.media.ImageReader
+import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.SystemClock
@@ -45,11 +48,28 @@ import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.abs
+import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.pow
 import kotlin.math.roundToInt
 import kotlin.math.roundToLong
+
+data class CameraModule(
+    val id: String,
+    val physicalId: String?,
+    val label: String,
+    val focalLengthMm: Float,
+    val eqFocalLength35mm: Float,
+    val minFocusDistance: Float,
+    val supportsManualControl: Boolean,
+    val supportsRaw: Boolean,
+    val isFixedFocus: Boolean,
+    val hardwareLevel: Int = CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_LEGACY
+) {
+    val selectionKey: String
+        get() = if (physicalId != null) "$id:$physicalId" else id
+}
 
 data class DarkCaptureBatch(
     val framePaths: List<String>,
@@ -80,6 +100,7 @@ class Camera2BracketingManager(private val context: Context) {
 
     companion object {
         private const val TAG = "Camera2Bracketing"
+        private const val CAM_DISCOVERY_TAG = "StackCamCam"
         const val EXPOSURE_MODE_HDR = 0
         const val EXPOSURE_MODE_NOISE_REDUCTION = 1
 
@@ -125,7 +146,15 @@ class Camera2BracketingManager(private val context: Context) {
     private var backgroundHandler: Handler? = null
 
     private var cameraId: String? = null
+    private var activePhysicalId: String? = null
     private var cameraDevice: CameraDevice? = null
+
+    var availableModules: List<CameraModule> = emptyList()
+        private set
+    var activeModule: CameraModule? = null
+        private set
+    var defaultMainModule: CameraModule? = null
+        private set
     private var captureSession: CameraCaptureSession? = null
     private var activeSurfaceTexture: SurfaceTexture? = null
     private var previewSurface: Surface? = null
@@ -253,138 +282,318 @@ class Camera2BracketingManager(private val context: Context) {
         }
     }
 
+    private fun hwLevelRank(level: Int): Int = when (level) {
+        CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_3 -> 4
+        CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_FULL -> 3
+        CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_LIMITED -> 2
+        CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_EXTERNAL -> 1
+        else -> 0
+    }
+
+    private fun computeEqFocalLength35mm(chars: CameraCharacteristics): Pair<Float, Float> {
+        val focal = chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)
+            ?.firstOrNull() ?: 0f
+        val physSize = chars.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)
+        val diag = if (physSize != null && physSize.width > 0f && physSize.height > 0f) {
+            hypot(physSize.width.toDouble(), physSize.height.toDouble()).toFloat()
+        } else {
+            0f
+        }
+        val eq35 = if (focal > 0f && diag > 0f) focal * 43.27f / diag else 0f
+        return Pair(focal, eq35)
+    }
+
     private fun selectRearCameraAndReadCapabilities() {
         try {
-            data class CameraCandidate(
+            data class RawCandidate(
                 val id: String,
+                val physicalId: String?,
                 val chars: CameraCharacteristics,
+                val focalMm: Float,
+                val eq35mm: Float,
                 val level: Int,
-                val hasManualSensor: Boolean,
+                val hasManual: Boolean,
                 val hasRaw: Boolean,
                 val minFocusD: Float
             )
 
-            val candidates = cameraManager.cameraIdList.mapNotNull { id ->
-                val chars = cameraManager.getCameraCharacteristics(id)
-                val facing = chars.get(CameraCharacteristics.LENS_FACING)
-                if (facing == CameraCharacteristics.LENS_FACING_BACK) {
-                    val level = chars.get(CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL)
-                        ?: CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_LEGACY
-                    val caps = chars.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES)
-                        ?: IntArray(0)
-                    val hasManual = caps.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR)
-                    val hasRaw = caps.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_RAW)
-                    val minFocusD = chars.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f
-                    Log.i(
-                        TAG,
-                        "Rear camera candidate id=$id hwLevel=$level manual=$hasManual raw=$hasRaw minFocusD=$minFocusD"
-                    )
-                    CameraCandidate(id, chars, level, hasManual, hasRaw, minFocusD)
-                } else {
-                    null
-                }
+            val rawCandidates = mutableListOf<RawCandidate>()
+            val seenKeys = mutableSetOf<String>()
+
+            fun inspectCamera(logicalId: String, physicalId: String?, chars: CameraCharacteristics) {
+                val key = if (physicalId != null) "$logicalId:$physicalId" else logicalId
+                if (!seenKeys.add(key)) return
+                val facing = chars.get(CameraCharacteristics.LENS_FACING) ?: return
+                if (facing != CameraCharacteristics.LENS_FACING_BACK) return
+
+                val level = chars.get(CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL)
+                    ?: CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_LEGACY
+                val caps = chars.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES) ?: IntArray(0)
+                val hasManual = caps.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR) &&
+                    (level == CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_FULL ||
+                        level == CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_3)
+                val streamMap = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+                val rawSizes = streamMap?.getOutputSizes(ImageFormat.RAW_SENSOR)
+                val hasRaw = caps.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_RAW) &&
+                    rawSizes != null && rawSizes.isNotEmpty()
+                val minFocusD = chars.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f
+                val (focalMm, eq35) = computeEqFocalLength35mm(chars)
+
+                Log.i(
+                    CAM_DISCOVERY_TAG,
+                    "Discovered rear candidate id=$logicalId phys=${physicalId ?: "-"} " +
+                        "focal=${String.format(Locale.US, "%.2f", focalMm)}mm " +
+                        "eq35=${String.format(Locale.US, "%.1f", eq35)}mm " +
+                        "hwLevel=$level minFocusD=$minFocusD raw=$hasRaw manual=$hasManual"
+                )
+                rawCandidates.add(
+                    RawCandidate(logicalId, physicalId, chars, focalMm, eq35, level, hasManual, hasRaw, minFocusD)
+                )
             }
 
-            // Prefer variable-focus (autofocus, minFocusD > 0) rear camera first, then hardware level,
-            // manual sensor capability, primary camera id "0", and RAW support.
-            val best = candidates.maxWithOrNull(
-                compareBy<CameraCandidate>(
-                    { it.minFocusD > 0f },
-                    {
-                        when (it.level) {
-                            CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_3 -> 4
-                            CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_FULL -> 3
-                            CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_LIMITED -> 2
-                            CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_EXTERNAL -> 1
-                            else -> 0
-                        }
-                    },
-                    { it.hasManualSensor },
-                    { it.id == "0" },
-                    { it.hasRaw }
-                )
-            ) ?: return
+            // 1. Standard cameraIdList + API 28+ physical sub-cameras
+            val scannedIds = linkedSetOf<String>()
+            cameraManager.cameraIdList.forEach { scannedIds.add(it) }
+            // 2. OriginOS / vendor-hidden rear cameras: safely probe numeric IDs "0".."7"
+            for (numId in 0..7) {
+                scannedIds.add(numId.toString())
+            }
 
-            cameraId = best.id
-            val chars = best.chars
-            cameraCharacteristics = chars
-            hardwareLevel = best.level
+            for (id in scannedIds) {
+                val chars = try {
+                    cameraManager.getCameraCharacteristics(id)
+                } catch (_: IllegalArgumentException) {
+                    continue
+                } catch (_: CameraAccessException) {
+                    continue
+                } catch (_: SecurityException) {
+                    continue
+                }
+                inspectCamera(id, null, chars)
 
-            val hasManualSensor = best.hasManualSensor
-            val hasRawCapability = best.hasRaw
-
-            supportsManualControl = hasManualSensor && (
-                hardwareLevel == CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_FULL ||
-                    hardwareLevel == CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_3
-                )
-
-            val shadingModes = chars.get(CameraCharacteristics.STATISTICS_INFO_AVAILABLE_LENS_SHADING_MAP_MODES)
-                ?: IntArray(0)
-            supportsLensShadingMap =
-                shadingModes.contains(CameraCharacteristics.STATISTICS_LENS_SHADING_MAP_MODE_ON)
-
-            minFocusDistance = best.minFocusD
-
-            // Fallback: if the selected logical camera still reports 0f (fixed focus), inspect physical sub-cameras.
-            if (minFocusDistance <= 0f) {
-                if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.P) {
-                    val physicalIds = chars.physicalCameraIds
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    val physicalIds = runCatching { chars.physicalCameraIds }.getOrDefault(emptySet())
                     for (physId in physicalIds) {
-                        val physChars = runCatching { cameraManager.getCameraCharacteristics(physId) }.getOrNull()
-                            ?: continue
-                        val physFocusD = physChars.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f
-                        Log.i(TAG, "Physical sub-camera id=$physId minFocusD=$physFocusD")
-                        if (physFocusD > minFocusDistance) {
-                            minFocusDistance = physFocusD
+                        val physChars = try {
+                            cameraManager.getCameraCharacteristics(physId)
+                        } catch (_: Exception) {
+                            continue
                         }
+                        inspectCamera(id, physId, physChars)
                     }
                 }
             }
 
-            chars.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)?.let {
-                exposureTimeRange = it
-            }
-            chars.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)?.let {
-                isoRange = it
+            if (rawCandidates.isEmpty()) {
+                Log.e(CAM_DISCOVERY_TAG, "No rear cameras found!")
+                return
             }
 
-            val streamMap = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
-            if (streamMap != null) {
-                val yuvSizes = streamMap.getOutputSizes(ImageFormat.YUV_420_888)
-                    ?.toList()
-                    .orEmpty()
-                captureSize = chooseBestCaptureSize(yuvSizes)
+            // Deduplicate near-identical 35mm-eq focal lengths (within 12% or 3mm), preferring:
+            // higher hardware level -> autofocus (minFocusD > 0) -> logical native ID -> RAW_SENSOR support
+            val bestComparator = compareBy<RawCandidate>(
+                { hwLevelRank(it.level) },
+                { it.minFocusD > 0f },
+                { it.physicalId == null },
+                { it.hasRaw },
+                { it.hasManual }
+            )
 
-                val previewSizes = streamMap.getOutputSizes(SurfaceTexture::class.java)
-                    ?.toList()
-                    .orEmpty()
-                previewSize = chooseBestPreviewSize(previewSizes, captureSize)
-                peakingSize = chooseBestPeakingSize(yuvSizes, captureSize)
-
-                val rawSizes = streamMap.getOutputSizes(ImageFormat.RAW_SENSOR)
-                    ?.toList()
-                    .orEmpty()
-                if (hasRawCapability && rawSizes.isNotEmpty()) {
-                    supportsRaw = true
-                    rawSize = rawSizes.maxByOrNull { it.width.toLong() * it.height.toLong() }
+            val deduped = mutableListOf<RawCandidate>()
+            for (cand in rawCandidates.sortedBy { if (it.eq35mm > 0f) it.eq35mm else 999f }) {
+                val existingIdx = deduped.indexOfFirst { existing ->
+                    if (cand.eq35mm <= 0f || existing.eq35mm <= 0f) {
+                        cand.id == existing.id && cand.physicalId == existing.physicalId
+                    } else {
+                        val diff = abs(cand.eq35mm - existing.eq35mm)
+                        diff <= 3.0f || diff / max(existing.eq35mm, cand.eq35mm) <= 0.12f
+                    }
+                }
+                if (existingIdx < 0) {
+                    deduped.add(cand)
+                } else if (bestComparator.compare(cand, deduped[existingIdx]) > 0) {
+                    deduped[existingIdx] = cand
                 }
             }
 
-            calibrationInfo = CalibrationManager.inspectCharacteristics(chars, supportsLensShadingMap)
-            sensorOrientation = chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
-            cameraIntrinsics = imuTracker.deriveIntrinsics(chars, captureSize)
+            val sorted = deduped.sortedBy { if (it.eq35mm > 0f) it.eq35mm else 999f }
 
-            Log.i(
-                TAG,
-                "Selected camera=$cameraId hwLevel=$hardwareLevel manual=$supportsManualControl " +
-                    "raw=$supportsRaw rawSize=$rawSize shadingMap=$supportsLensShadingMap " +
-                    "sensorOrient=$sensorOrientation fx=${cameraIntrinsics.fx.toInt()} " +
-                    "minFocusD=$minFocusDistance expRange=$exposureTimeRange isoRange=$isoRange " +
-                    "focusCal=${calibrationInfo.focusDistanceCalibration} imu=${imuTracker.sensorDescription}"
-            )
-        } catch (e: CameraAccessException) {
-            Log.e(TAG, "Failed to inspect camera characteristics", e)
+            // Normalize labels to the main ~23-28mm lens
+            val mainRef = sorted
+                .filter { it.eq35mm in 20f..32f }
+                .minByOrNull { abs(it.eq35mm - 25f) }
+                ?: sorted.firstOrNull { it.id == "0" && it.physicalId == null }
+                ?: sorted.firstOrNull { it.minFocusD > 0f }
+                ?: sorted.first()
+
+            val mainEq = if (mainRef.eq35mm > 0f) mainRef.eq35mm else 24f
+
+            val modules = sorted.map { cand ->
+                val zoom = if (cand.eq35mm > 0f) cand.eq35mm / mainEq else 1f
+                val label = when {
+                    cand.eq35mm <= 0f -> "Cam ${cand.physicalId ?: cand.id}"
+                    zoom in 0.85f..1.18f -> "1x"
+                    zoom < 0.85f -> String.format(Locale.US, "%.1fx", zoom)
+                    abs(zoom - zoom.roundToInt()) <= 0.18f -> "${zoom.roundToInt()}x"
+                    else -> String.format(Locale.US, "%.1fx", zoom)
+                }
+                CameraModule(
+                    id = cand.id,
+                    physicalId = cand.physicalId,
+                    label = label,
+                    focalLengthMm = cand.focalMm,
+                    eqFocalLength35mm = cand.eq35mm,
+                    minFocusDistance = cand.minFocusD,
+                    supportsManualControl = cand.hasManual,
+                    supportsRaw = cand.hasRaw,
+                    isFixedFocus = cand.minFocusD <= 0f,
+                    hardwareLevel = cand.level
+                )
+            }
+
+            availableModules = modules
+            modules.forEach { m ->
+                Log.i(
+                    CAM_DISCOVERY_TAG,
+                    "Module [${m.label}] id=${m.id} phys=${m.physicalId ?: "-"} " +
+                        "focal=${String.format(Locale.US, "%.2f", m.focalLengthMm)}mm " +
+                        "eq35=${String.format(Locale.US, "%.1f", m.eqFocalLength35mm)}mm " +
+                        "hwLevel=${m.hardwareLevel} minFocusD=${m.minFocusDistance} " +
+                        "fixedFocus=${m.isFixedFocus} raw=${m.supportsRaw} manual=${m.supportsManualControl}"
+                )
+            }
+
+            val preferredMain = modules.firstOrNull { it.label == "1x" }
+                ?: modules.firstOrNull { it.id == mainRef.id && it.physicalId == mainRef.physicalId }
+                ?: modules.first()
+            defaultMainModule = preferredMain
+            loadModuleCapabilities(preferredMain)
+        } catch (e: Exception) {
+            Log.e(CAM_DISCOVERY_TAG, "Failed to inspect camera characteristics", e)
         }
+    }
+
+    private fun loadModuleCapabilities(module: CameraModule) {
+        val targetCharsId = module.physicalId ?: module.id
+        val chars = cameraManager.getCameraCharacteristics(targetCharsId)
+        cameraId = module.id
+        activePhysicalId = module.physicalId
+        activeModule = module
+        cameraCharacteristics = chars
+        hardwareLevel = module.hardwareLevel
+        supportsManualControl = module.supportsManualControl
+        supportsRaw = module.supportsRaw
+        minFocusDistance = module.minFocusDistance
+        rawSize = null
+
+        val shadingModes = chars.get(CameraCharacteristics.STATISTICS_INFO_AVAILABLE_LENS_SHADING_MAP_MODES)
+            ?: IntArray(0)
+        supportsLensShadingMap =
+            shadingModes.contains(CameraCharacteristics.STATISTICS_LENS_SHADING_MAP_MODE_ON)
+
+        chars.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)?.let {
+            exposureTimeRange = it
+        }
+        chars.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)?.let {
+            isoRange = it
+        }
+
+        val streamMap = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+        if (streamMap != null) {
+            val yuvSizes = streamMap.getOutputSizes(ImageFormat.YUV_420_888)?.toList().orEmpty()
+            captureSize = chooseBestCaptureSize(yuvSizes)
+
+            val previewSizes = streamMap.getOutputSizes(SurfaceTexture::class.java)?.toList().orEmpty()
+            previewSize = chooseBestPreviewSize(previewSizes, captureSize)
+            peakingSize = chooseBestPeakingSize(yuvSizes, captureSize)
+
+            val rawSizes = streamMap.getOutputSizes(ImageFormat.RAW_SENSOR)?.toList().orEmpty()
+            if (module.supportsRaw && rawSizes.isNotEmpty()) {
+                supportsRaw = true
+                rawSize = rawSizes.maxByOrNull { it.width.toLong() * it.height.toLong() }
+            } else {
+                supportsRaw = false
+            }
+        }
+
+        calibrationInfo = CalibrationManager.inspectCharacteristics(chars, supportsLensShadingMap)
+        sensorOrientation = chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
+        cameraIntrinsics = imuTracker.deriveIntrinsics(chars, captureSize)
+
+        Log.i(
+            CAM_DISCOVERY_TAG,
+            "Active module [${module.label}] id=${module.id} phys=${module.physicalId ?: "-"} " +
+                "preview=$previewSize capture=$captureSize raw=$supportsRaw:$rawSize " +
+                "minFocusD=$minFocusDistance fixedFocus=${module.isFixedFocus} orient=$sensorOrientation"
+        )
+    }
+
+    /**
+     * Switches cleanly to [module], closing the active camera session and reopening
+     * with per-module characteristics (using `OutputConfiguration.setPhysicalCameraId`
+     * when targeting a physical sub-camera on API 28+).
+     * Falls back safely to the main 1x module if OriginOS blocks an auxiliary lens.
+     */
+    fun switchCamera(
+        module: CameraModule,
+        enableRawOutput: Boolean,
+        enablePeakingOutput: Boolean,
+        onNotice: ((String) -> Unit)? = null,
+        onSwitched: ((CameraModule) -> Unit)? = null
+    ) {
+        if (isCapturing.get()) return
+        val surface = activeSurfaceTexture ?: return
+        val previous = activeModule
+        closeCamera()
+
+        try {
+            loadModuleCapabilities(module)
+        } catch (e: Exception) {
+            Log.e(CAM_DISCOVERY_TAG, "Failed loading capabilities for ${module.label}", e)
+            val fallback = defaultMainModule ?: previous
+            if (fallback != null) {
+                runCatching { loadModuleCapabilities(fallback) }
+                onNotice?.invoke("${module.label} unavailable — switched back to ${fallback.label}")
+                onSwitched?.invoke(fallback)
+                openCamera(
+                    onError = { err -> onNotice?.invoke("Camera error: $err") },
+                    onOpened = { startPreview(surface, enableRawOutput && fallback.supportsRaw, enablePeakingOutput) }
+                )
+            }
+            return
+        }
+
+        openCamera(
+            onError = { err ->
+                Log.w(CAM_DISCOVERY_TAG, "OriginOS rejected ${module.label} ($err) — falling back to 1x")
+                val fallback = defaultMainModule
+                if (fallback != null && fallback.selectionKey != module.selectionKey) {
+                    closeCamera()
+                    runCatching { loadModuleCapabilities(fallback) }
+                    onNotice?.invoke("${module.label} blocked by system — fell back to ${fallback.label}")
+                    onSwitched?.invoke(fallback)
+                    openCamera(
+                        onError = { e2 -> onNotice?.invoke("Camera error: $e2") },
+                        onOpened = {
+                            startPreview(surface, enableRawOutput && fallback.supportsRaw, enablePeakingOutput)
+                        }
+                    )
+                } else {
+                    onNotice?.invoke("Camera error: $err")
+                }
+            },
+            onOpened = {
+                onSwitched?.invoke(module)
+                startPreview(
+                    surfaceTexture = surface,
+                    enableRawOutput = enableRawOutput && module.supportsRaw,
+                    enablePeakingOutput = enablePeakingOutput,
+                    onRawRejected = {
+                        onNotice?.invoke("RAW not supported on ${module.label} — disabled for this lens")
+                    }
+                )
+            }
+        )
     }
 
     private fun chooseBestPeakingSize(sizes: List<Size>, refSize: Size): Size {
@@ -478,7 +687,8 @@ class Camera2BracketingManager(private val context: Context) {
     fun startPreview(
         surfaceTexture: SurfaceTexture,
         enableRawOutput: Boolean = false,
-        enablePeakingOutput: Boolean = false
+        enablePeakingOutput: Boolean = false,
+        onRawRejected: (() -> Unit)? = null
     ) {
         activeSurfaceTexture = surfaceTexture
         isPeakingEnabled.set(enablePeakingOutput)
@@ -547,31 +757,56 @@ class Camera2BracketingManager(private val context: Context) {
             }
             sessionIncludesPeaking = enablePeakingOutput
 
-            @Suppress("DEPRECATION")
-            camera.createCaptureSession(
-                outputSurfaces,
-                object : CameraCaptureSession.StateCallback() {
-                    override fun onConfigured(session: CameraCaptureSession) {
-                        if (cameraDevice == null) {
-                            session.close()
-                            return
-                        }
-                        captureSession = session
-                        submitAutoPreviewRequest()
-                        Log.i(
-                            TAG,
-                            "Session configured (preview=$previewSize, yuv=$captureSize, raw=$attachRaw, peak=$enablePeakingOutput:$peakingSize)"
-                        )
+            val stateCallback = object : CameraCaptureSession.StateCallback() {
+                override fun onConfigured(session: CameraCaptureSession) {
+                    if (cameraDevice == null) {
+                        session.close()
+                        return
                     }
+                    captureSession = session
+                    submitAutoPreviewRequest()
+                    Log.i(
+                        CAM_DISCOVERY_TAG,
+                        "Session configured (id=$cameraId phys=${activePhysicalId ?: "-"} " +
+                            "preview=$previewSize yuv=$captureSize raw=$attachRaw peak=$enablePeakingOutput:$peakingSize)"
+                    )
+                }
 
-                    override fun onConfigureFailed(session: CameraCaptureSession) {
-                        Log.e(TAG, "Capture session configuration failed (raw=$attachRaw, peak=$enablePeakingOutput)")
+                override fun onConfigureFailed(session: CameraCaptureSession) {
+                    Log.e(CAM_DISCOVERY_TAG, "Session configure failed (raw=$attachRaw, peak=$enablePeakingOutput)")
+                    if (attachRaw) {
+                        // Safe per-lens RAW fallback
+                        supportsRaw = false
+                        activeModule = activeModule?.copy(supportsRaw = false)
+                        onRawRejected?.invoke()
+                        startPreview(surfaceTexture, enableRawOutput = false, enablePeakingOutput = enablePeakingOutput)
                     }
-                },
-                backgroundHandler
-            )
+                }
+            }
+
+            val physId = activePhysicalId
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && physId != null) {
+                val configs = outputSurfaces.map { surf ->
+                    OutputConfiguration(surf).apply { setPhysicalCameraId(physId) }
+                }
+                val handler = backgroundHandler
+                val executor = java.util.concurrent.Executor { cmd ->
+                    if (handler != null) handler.post(cmd) else cmd.run()
+                }
+                camera.createCaptureSession(
+                    SessionConfiguration(SessionConfiguration.SESSION_REGULAR, configs, executor, stateCallback)
+                )
+            } else {
+                @Suppress("DEPRECATION")
+                camera.createCaptureSession(outputSurfaces, stateCallback, backgroundHandler)
+            }
         } catch (e: CameraAccessException) {
-            Log.e(TAG, "startPreview failed", e)
+            Log.e(CAM_DISCOVERY_TAG, "startPreview failed", e)
+            if (attachRaw) {
+                supportsRaw = false
+                onRawRejected?.invoke()
+                startPreview(surfaceTexture, enableRawOutput = false, enablePeakingOutput = enablePeakingOutput)
+            }
         }
     }
 

@@ -61,7 +61,11 @@ class MainActivity : ComponentActivity() {
             supportsRaw = cameraManager.supportsRaw,
             nativeEngineReady = nativeReady,
             calibrationInfo = cameraManager.calibrationInfo,
-            imuSensorStatus = cameraManager.imuSensorDescription
+            imuSensorStatus = cameraManager.imuSensorDescription,
+            availableModules = cameraManager.availableModules,
+            selectedModuleId = cameraManager.activeModule?.selectionKey,
+            activeCameraLabel = cameraManager.activeModule?.label.orEmpty(),
+            isFixedFocusLens = cameraManager.activeModule?.isFixedFocus ?: (cameraManager.minFocusDistance <= 0f)
         )
 
         hasCameraPermission = isCameraPermissionGranted()
@@ -112,6 +116,33 @@ class MainActivity : ComponentActivity() {
                         onToggleFocusPeaking = { viewModel.toggleFocusPeaking(cameraManager) },
                         onToggleRangePicker = viewModel::toggleRangePicker,
                         onCancelRangePicker = viewModel::cancelRangePicker,
+                        onSelectCameraModule = { module ->
+                            cameraManager.switchCamera(
+                                module = module,
+                                enableRawOutput = viewModel.uiState.value.isRawEnabled,
+                                enablePeakingOutput = viewModel.uiState.value.isFocusPeakingEnabled,
+                                onNotice = { msg ->
+                                    runOnUiThread { viewModel.showTransientInfo(msg) }
+                                },
+                                onSwitched = { switched ->
+                                    runOnUiThread {
+                                        viewModel.syncHardwareCapabilities(
+                                            minFocusDistance = cameraManager.minFocusDistance,
+                                            supportsManualControl = cameraManager.supportsManualControl,
+                                            supportsRaw = cameraManager.supportsRaw,
+                                            nativeEngineReady = NativeStacker.ensureLoaded(),
+                                            calibrationInfo = cameraManager.calibrationInfo,
+                                            imuSensorStatus = cameraManager.imuSensorDescription,
+                                            availableModules = cameraManager.availableModules,
+                                            selectedModuleId = switched.selectionKey,
+                                            activeCameraLabel = switched.label,
+                                            isFixedFocusLens = switched.isFixedFocus,
+                                            resetFocusRange = true
+                                        )
+                                    }
+                                }
+                            )
+                        },
                         onOpenCalibrationDialog = { viewModel.setShowCalibrationDialog(true) },
                         onDismissCalibrationDialog = { viewModel.setShowCalibrationDialog(false) },
                         onCaptureDarkFrame = { viewModel.captureMasterDarkFrame(cameraManager) },

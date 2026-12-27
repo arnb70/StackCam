@@ -385,6 +385,9 @@ fun SessionViewerScreen(
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             MiniBadge(activeRecord.badgeLabel, Color(0xFF94A3B8))
+                            activeRecord.metadata.lensSummary?.let { lens ->
+                                MiniBadge(lens, Color(0xFFFBBF24))
+                            }
                             if (activeRecord.metadata.hasHdr) {
                                 MiniBadge("HDR", MaterialTheme.colorScheme.secondary)
                             }

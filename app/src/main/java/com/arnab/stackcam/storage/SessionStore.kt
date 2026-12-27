@@ -35,8 +35,18 @@ data class SessionMetadata(
     val alignMs: Long = 0L,
     val mergeMs: Long = 0L,
     val saveMs: Long = 0L,
-    val peakMode: Boolean = false
+    val peakMode: Boolean = false,
+    val cameraLabel: String = "",
+    val eqFocalLength35mm: Float = 0f
 ) {
+    val lensSummary: String?
+        get() = when {
+            cameraLabel.isNotBlank() && eqFocalLength35mm > 0f ->
+                String.format(Locale.US, "%s • %.0fmm", cameraLabel, eqFocalLength35mm)
+            cameraLabel.isNotBlank() -> cameraLabel
+            else -> null
+        }
+
     val timingSummary: String?
         get() {
             if (captureMs <= 0L && alignMs <= 0L && mergeMs <= 0L && saveMs <= 0L) return null
@@ -66,6 +76,8 @@ data class SessionMetadata(
         put("merge_ms", mergeMs)
         put("save_ms", saveMs)
         put("peak_mode", peakMode)
+        if (cameraLabel.isNotBlank()) put("camera_label", cameraLabel)
+        if (eqFocalLength35mm > 0f) put("eq_focal_length_35mm", eqFocalLength35mm.toDouble())
         if (rawFileNames.isNotEmpty()) {
             put("raw_files", JSONArray().apply { rawFileNames.forEach(::put) })
         }
@@ -133,7 +145,9 @@ data class SessionMetadata(
                 alignMs = json.optLong("align_ms", 0L),
                 mergeMs = json.optLong("merge_ms", 0L),
                 saveMs = json.optLong("save_ms", 0L),
-                peakMode = json.optBoolean("peak_mode", false)
+                peakMode = json.optBoolean("peak_mode", false),
+                cameraLabel = json.optString("camera_label", ""),
+                eqFocalLength35mm = json.optDouble("eq_focal_length_35mm", 0.0).toFloat()
             )
         }
     }

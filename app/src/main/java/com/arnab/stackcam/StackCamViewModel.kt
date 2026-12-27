@@ -12,6 +12,7 @@ import com.arnab.stackcam.ai.AiMergeEngine
 import com.arnab.stackcam.camera.CalibrationManager
 import com.arnab.stackcam.camera.Camera2BracketingManager
 import com.arnab.stackcam.camera.CameraCalibrationInfo
+import com.arnab.stackcam.camera.CameraModule
 import com.arnab.stackcam.storage.GallerySaver
 import com.arnab.stackcam.storage.SessionMetadata
 import com.arnab.stackcam.storage.SessionRecord
@@ -55,6 +56,10 @@ data class StackUiState(
     val isRawEnabled: Boolean = false,
     val isAiMergeEnabled: Boolean = false,
     val isFocusPeakingEnabled: Boolean = false,
+    val isFixedFocusLens: Boolean = false,
+    val availableModules: List<CameraModule> = emptyList(),
+    val selectedModuleId: String? = null,
+    val activeCameraLabel: String = "",
     val rangePickerStep: RangePickerStep = RangePickerStep.OFF,
     val aiStatusLabel: String = "Off",
     val nativeEngineReady: Boolean = false,
@@ -225,25 +230,37 @@ class StackCamViewModel(application: Application) : AndroidViewModel(application
         supportsRaw: Boolean,
         nativeEngineReady: Boolean,
         calibrationInfo: CameraCalibrationInfo,
-        imuSensorStatus: String = "Unavailable"
+        imuSensorStatus: String = "Unavailable",
+        availableModules: List<CameraModule> = emptyList(),
+        selectedModuleId: String? = null,
+        activeCameraLabel: String = "",
+        isFixedFocusLens: Boolean = minFocusDistance <= 0f,
+        resetFocusRange: Boolean = false
     ) {
         val safeMax = max(0f, minFocusDistance)
         val existingDark = CalibrationManager.loadDarkFrameMeta(getApplication())
         _uiState.update { state ->
-            val initializedNear =
-                if (state.nearDiopter == 0f && state.minFocusDistance == 0f && safeMax > 0f) {
+            val initializedNear = when {
+                isFixedFocusLens -> 0f
+                resetFocusRange || (state.nearDiopter == 0f && state.minFocusDistance == 0f && safeMax > 0f) ->
                     safeMax.coerceAtMost(6.0f)
-                } else {
-                    state.nearDiopter.coerceIn(0f, safeMax)
-                }
+                else -> state.nearDiopter.coerceIn(0f, safeMax)
+            }
+            val initializedFar = if (isFixedFocusLens || resetFocusRange) 0f else state.farDiopter.coerceIn(0f, safeMax)
             state.copy(
                 minFocusDistance = safeMax,
                 supportsManualControl = supportsManualControl,
                 supportsRaw = supportsRaw,
                 isRawEnabled = if (supportsRaw) state.isRawEnabled else false,
+                isFixedFocusLens = isFixedFocusLens,
+                isHdrEnabled = if (isFixedFocusLens) true else state.isHdrEnabled,
+                rangePickerStep = if (isFixedFocusLens) RangePickerStep.OFF else state.rangePickerStep,
+                availableModules = if (availableModules.isNotEmpty()) availableModules else state.availableModules,
+                selectedModuleId = selectedModuleId ?: state.selectedModuleId,
+                activeCameraLabel = activeCameraLabel.ifBlank { state.activeCameraLabel },
                 nativeEngineReady = nativeEngineReady,
                 nearDiopter = initializedNear,
-                farDiopter = state.farDiopter.coerceIn(0f, safeMax),
+                farDiopter = initializedFar,
                 calibrationInfo = calibrationInfo,
                 imuSensorStatus = imuSensorStatus,
                 hasDarkFrame = existingDark != null,
@@ -259,6 +276,10 @@ class StackCamViewModel(application: Application) : AndroidViewModel(application
                 }
             )
         }
+    }
+
+    fun showTransientInfo(message: String) {
+        _uiState.update { it.copy(processingState = ProcessingState.Info(message)) }
     }
 
     fun setHdrEnabled(enabled: Boolean) {
@@ -742,7 +763,9 @@ class StackCamViewModel(application: Application) : AndroidViewModel(application
                         alignMs = alignMs,
                         mergeMs = mergeMs,
                         saveMs = saveMs,
-                        peakMode = snapshot.isFocusPeakingEnabled
+                        peakMode = snapshot.isFocusPeakingEnabled,
+                        cameraLabel = cameraManager.activeModule?.label.orEmpty(),
+                        eqFocalLength35mm = cameraManager.activeModule?.eqFocalLength35mm ?: 0f
                     )
                     SessionStore.saveMetadata(sessionDir, meta)
                     sessionCommitted = true

@@ -72,6 +72,7 @@ import com.arnab.stackcam.BuildConfig
 import com.arnab.stackcam.ProcessingState
 import com.arnab.stackcam.RangePickerStep
 import com.arnab.stackcam.StackUiState
+import com.arnab.stackcam.camera.CameraModule
 import com.arnab.stackcam.ui.theme.StackObsidian
 import com.arnab.stackcam.ui.theme.StackSurface
 import com.arnab.stackcam.ui.theme.StackSurfaceVariant
@@ -96,6 +97,7 @@ fun StackCamScreen(
     onToggleFocusPeaking: () -> Unit,
     onToggleRangePicker: () -> Unit,
     onCancelRangePicker: () -> Unit,
+    onSelectCameraModule: (CameraModule) -> Unit,
     onOpenCalibrationDialog: () -> Unit,
     onDismissCalibrationDialog: () -> Unit,
     onCaptureDarkFrame: () -> Unit,
@@ -219,6 +221,10 @@ fun StackCamScreen(
                     peakingBitmap = if (uiState.isFocusPeakingEnabled) peakingBitmap else null,
                     peakingTick = peakingTick,
                     processingState = uiState.processingState,
+                    availableModules = uiState.availableModules,
+                    selectedModuleId = uiState.selectedModuleId,
+                    isBusy = uiState.isBusy,
+                    onSelectCameraModule = onSelectCameraModule,
                     onSurfaceAvailable = onSurfaceAvailable,
                     onSurfaceDestroyed = onSurfaceDestroyed,
                     onTapToFocus = onTapToFocus,
@@ -311,18 +317,12 @@ private fun TopStatusBar(
                 horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 Text(
-                    text = "StackCam",
-                    style = MaterialTheme.typography.titleLarge,
+                    text = "StackCam ${BuildConfig.VERSION_NAME}",
+                    style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.SemiBold,
                     color = StackTextPrimary,
                     maxLines = 1,
-                    modifier = Modifier.alignByBaseline()
-                )
-                Text(
-                    text = "v${BuildConfig.VERSION_NAME}",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = StackTextSecondary,
-                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.alignByBaseline()
                 )
             }
@@ -480,6 +480,49 @@ private fun CalibrationDialog(
                     "${info.blackLevelPattern?.joinToString("/") ?: "—"}  |  ${info.whiteLevel ?: "—"}"
                 )
 
+                if (uiState.availableModules.isNotEmpty()) {
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = StackSurfaceVariant,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Text(
+                                text = "Camera IDs (${uiState.availableModules.size} rear)",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                color = StackTextPrimary
+                            )
+                            uiState.availableModules.forEach { mod ->
+                                val activeMark = if (mod.selectionKey == uiState.selectedModuleId) "● " else ""
+                                val physPart = if (mod.physicalId != null) "/p${mod.physicalId}" else ""
+                                val rawPart = if (mod.supportsRaw) "RAW" else "noRAW"
+                                Text(
+                                    text = "$activeMark${mod.label}  id=${mod.id}$physPart  " +
+                                        String.format(
+                                            Locale.US,
+                                            "%.1fmm(%.0f)  d=%.1f  %s",
+                                            mod.focalLengthMm,
+                                            mod.eqFocalLength35mm,
+                                            mod.minFocusDistance,
+                                            rawPart
+                                        ),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (mod.selectionKey == uiState.selectedModuleId) {
+                                        MaterialTheme.colorScheme.primary
+                                    } else {
+                                        StackTextSecondary
+                                    }
+                                )
+                            }
+                        }
+                    }
+                }
+
                 Spacer(modifier = Modifier.height(6.dp))
 
                 Surface(
@@ -570,6 +613,10 @@ private fun ViewfinderArea(
     peakingBitmap: Bitmap?,
     peakingTick: Int,
     processingState: ProcessingState,
+    availableModules: List<CameraModule>,
+    selectedModuleId: String?,
+    isBusy: Boolean,
+    onSelectCameraModule: (CameraModule) -> Unit,
     onSurfaceAvailable: (SurfaceTexture) -> Unit,
     onSurfaceDestroyed: () -> Unit,
     onTapToFocus: (normX: Float, normY: Float) -> Unit,
@@ -702,6 +749,40 @@ private fun ViewfinderArea(
                         )
                     }
                 }
+            } else if (availableModules.size > 1 && !isBusy) {
+                Surface(
+                    shape = RoundedCornerShape(50),
+                    color = Color(0x990A0B0E),
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .padding(bottom = 12.dp)
+                        .border(1.dp, Color(0x33FFFFFF), RoundedCornerShape(50))
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        availableModules.forEach { mod ->
+                            val selected = mod.selectionKey == selectedModuleId
+                            Surface(
+                                shape = RoundedCornerShape(50),
+                                color = if (selected) Color(0xE6FFFFFF) else Color.Transparent,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(50))
+                                    .clickable { if (!selected) onSelectCameraModule(mod) }
+                            ) {
+                                Text(
+                                    text = mod.label,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                    color = if (selected) Color(0xFF0A0B0E) else Color.White,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                                )
+                            }
+                        }
+                    }
+                }
             }
         } else {
             Column(
@@ -796,6 +877,14 @@ private fun UnifiedStackControlDrawer(
                         modifier = Modifier.padding(horizontal = 10.dp, vertical = 3.dp)
                     )
                 }
+            }
+            if (uiState.isFixedFocusLens) {
+                Text(
+                    text = "Fixed focus (HDR only)",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = Color(0xFFFBBF24),
+                    modifier = Modifier.padding(bottom = 2.dp)
+                )
             }
             LabeledSliderRow(
                 label = "Near Focus",

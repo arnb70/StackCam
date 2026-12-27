@@ -67,6 +67,33 @@ object NativeStacker {
     ): Boolean
 
     /**
+     * Zero-JPEG-roundtrip direct-buffer focus stacking entry point.
+     * Consumes tightly packed planar I420 [yBuffers]/[uBuffers]/[vBuffers] directly from RAM:
+     * - Full-res Y plane feeds IMU check, ORB/ECC alignment, and 0.5x Laplacian scoring directly (zero BGR2GRAY).
+     * - Converts aligned frames once to BGR/CV_32FC3 right before photometric matching & pyramid blending.
+     */
+    external fun alignAndFocusStackYuv(
+        yBuffers: Array<java.nio.ByteBuffer>,
+        uBuffers: Array<java.nio.ByteBuffer>,
+        vBuffers: Array<java.nio.ByteBuffer>,
+        width: Int,
+        height: Int,
+        outputPath: String,
+        imuHomographies: FloatArray? = null,
+        shakeScores: FloatArray? = null,
+        frameWeights: FloatArray? = null,
+        deghostMaskPath: String? = null,
+        sessionPlanesDir: String? = null,
+        focusMapOutputPath: String? = null,
+        workerThreads: Int = 4,
+        highMemMode: Boolean = false,
+        timingsOut: LongArray? = null,
+        noiseFloorScale: Float = 1.0f,
+        alignRoiMargin: Float = 0.12f,
+        maxScaleDelta: Float = 0.10f
+    ): Boolean
+
+    /**
      * Aligns (gyroscope/IMU homography + MTB refinement) and exposure-stacks [imagePaths] into [outputPath].
      *
      * @param timingsOut Optional length-4 array filled natively with `[loadMs, alignMs, mergeMs, saveMs]`.

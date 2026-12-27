@@ -14,6 +14,7 @@ import com.arnab.stackcam.camera.Camera2BracketingManager
 import com.arnab.stackcam.camera.CameraCalibrationInfo
 import com.arnab.stackcam.camera.CameraModule
 import com.arnab.stackcam.camera.SensorProfile
+import com.arnab.stackcam.storage.FocusRackVideoExporter
 import com.arnab.stackcam.storage.GallerySaver
 import com.arnab.stackcam.storage.SessionMetadata
 import com.arnab.stackcam.storage.SessionRecord
@@ -65,6 +66,9 @@ data class StackUiState(
     val supportsHiResMode: Boolean = false,
     val isHiResEnabled: Boolean = false,
     val hiResLabel: String? = null,
+    val lensFocalLengthMm: Float = 6.9f,
+    val lensAperture: Float = 1.8f,
+    val sensorDiagMm: Float = 12.0f,
     val rangePickerStep: RangePickerStep = RangePickerStep.OFF,
     val aiStatusLabel: String = "Off",
     val nativeEngineReady: Boolean = false,
@@ -96,6 +100,22 @@ data class StackUiState(
 
     val hasFocusRange: Boolean
         get() = abs(nearDiopter - farDiopter) >= StackCamViewModel.MIN_FOCUS_RANGE_DIOPTER
+
+    /**
+     * DOF-based recommended minimum focus frame count so circles of confusion overlap cleanly.
+     * Step in diopters: ΔD = 1000 * 2 * N * CoC / f² (where CoC = sensorDiagMm / 1500).
+     */
+    val recommendedFocusFrameCount: Int
+        get() {
+            val rangeD = abs(nearDiopter - farDiopter)
+            if (rangeD < 0.05f || lensFocalLengthMm <= 0.1f || lensAperture <= 0.1f) {
+                return focusFrameCount
+            }
+            val cocMm = sensorDiagMm / 1500f
+            val stepD = (1000f * 2f * lensAperture * cocMm) / (lensFocalLengthMm * lensFocalLengthMm)
+            if (stepD <= 1e-4f) return focusFrameCount
+            return (kotlin.math.ceil(rangeD / stepD).toInt() + 1).coerceIn(3, 15)
+        }
 
     val statusSummary: String
         get() = when {
@@ -230,6 +250,24 @@ class StackCamViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
+    fun exportFocusRackMp4(record: SessionRecord) {
+        viewModelScope.launch {
+            _uiState.update { it.copy(processingState = ProcessingState.Merging("Encoding focus-rack MP4...")) }
+            val uri = withContext(Dispatchers.IO) {
+                FocusRackVideoExporter.exportToMovies(getApplication(), record)
+            }
+            _uiState.update {
+                it.copy(
+                    processingState = if (uri != null) {
+                        ProcessingState.Info("Saved Focus Rack MP4 to Movies/StackCam")
+                    } else {
+                        ProcessingState.Error("Failed exporting Focus Rack MP4")
+                    }
+                )
+            }
+        }
+    }
+
     fun syncHardwareCapabilities(
         minFocusDistance: Float,
         supportsManualControl: Boolean,
@@ -245,7 +283,10 @@ class StackCamViewModel(application: Application) : AndroidViewModel(application
         sensorProfile: SensorProfile = SensorProfile.DEFAULT_MAIN,
         supportsHiResMode: Boolean = false,
         isHiResEnabled: Boolean = false,
-        hiResLabel: String? = null
+        hiResLabel: String? = null,
+        lensFocalLengthMm: Float = 6.9f,
+        lensAperture: Float = 1.8f,
+        sensorDiagMm: Float = 12.0f
     ) {
         val safeMax = max(0f, minFocusDistance)
         val existingDark = CalibrationManager.loadDarkFrameMeta(getApplication())
@@ -278,6 +319,9 @@ class StackCamViewModel(application: Application) : AndroidViewModel(application
                 supportsHiResMode = supportsHiResMode,
                 isHiResEnabled = if (supportsHiResMode) isHiResEnabled else false,
                 hiResLabel = hiResLabel,
+                lensFocalLengthMm = if (lensFocalLengthMm > 0.1f) lensFocalLengthMm else state.lensFocalLengthMm,
+                lensAperture = if (lensAperture > 0.1f) lensAperture else state.lensAperture,
+                sensorDiagMm = if (sensorDiagMm > 0.1f) sensorDiagMm else state.sensorDiagMm,
                 focusFrameCount = nextFrameCount,
                 nativeEngineReady = nativeEngineReady,
                 nearDiopter = initializedNear,
@@ -662,22 +706,48 @@ class StackCamViewModel(application: Application) : AndroidViewModel(application
                     _uiState.update { it.copy(processingState = ProcessingState.Merging("Merging focus planes...")) }
                     val focusOk = withContext(Dispatchers.Default) {
                         if (!NativeStacker.ensureLoaded()) return@withContext false
-                        NativeStacker.alignAndFocusStack(
-                            imagePaths = captureResult.framePaths.toTypedArray(),
-                            outputPath = focusHybridTempFile.absolutePath,
-                            imuHomographies = captureResult.imuHomographies,
-                            shakeScores = captureResult.shakeScores,
-                            frameWeights = frameWeights,
-                            deghostMaskPath = deghostMaskFile?.absolutePath,
-                            sessionPlanesDir = sessionPlanesDir.absolutePath,
-                            focusMapOutputPath = focusMapFile.absolutePath,
-                            workerThreads = deviceTier.workerThreads,
-                            highMemMode = deviceTier.isHighMemDevice,
-                            timingsOut = primaryTimings,
-                            noiseFloorScale = profile.noiseFloorScale,
-                            alignRoiMargin = profile.alignRoiMargin,
-                            maxScaleDelta = profile.maxScaleDelta
-                        )
+                        if (captureResult.yuvFrames.size >= 2) {
+                            val yArr = captureResult.yuvFrames.map { it.yBuffer }.toTypedArray()
+                            val uArr = captureResult.yuvFrames.map { it.uBuffer }.toTypedArray()
+                            val vArr = captureResult.yuvFrames.map { it.vBuffer }.toTypedArray()
+                            NativeStacker.alignAndFocusStackYuv(
+                                yBuffers = yArr,
+                                uBuffers = uArr,
+                                vBuffers = vArr,
+                                width = captureResult.yuvFrames[0].width,
+                                height = captureResult.yuvFrames[0].height,
+                                outputPath = focusHybridTempFile.absolutePath,
+                                imuHomographies = captureResult.imuHomographies,
+                                shakeScores = captureResult.shakeScores,
+                                frameWeights = frameWeights,
+                                deghostMaskPath = deghostMaskFile?.absolutePath,
+                                sessionPlanesDir = sessionPlanesDir.absolutePath,
+                                focusMapOutputPath = focusMapFile.absolutePath,
+                                workerThreads = deviceTier.workerThreads,
+                                highMemMode = deviceTier.isHighMemDevice,
+                                timingsOut = primaryTimings,
+                                noiseFloorScale = profile.noiseFloorScale,
+                                alignRoiMargin = profile.alignRoiMargin,
+                                maxScaleDelta = profile.maxScaleDelta
+                            )
+                        } else {
+                            NativeStacker.alignAndFocusStack(
+                                imagePaths = captureResult.framePaths.toTypedArray(),
+                                outputPath = focusHybridTempFile.absolutePath,
+                                imuHomographies = captureResult.imuHomographies,
+                                shakeScores = captureResult.shakeScores,
+                                frameWeights = frameWeights,
+                                deghostMaskPath = deghostMaskFile?.absolutePath,
+                                sessionPlanesDir = sessionPlanesDir.absolutePath,
+                                focusMapOutputPath = focusMapFile.absolutePath,
+                                workerThreads = deviceTier.workerThreads,
+                                highMemMode = deviceTier.isHighMemDevice,
+                                timingsOut = primaryTimings,
+                                noiseFloorScale = profile.noiseFloorScale,
+                                alignRoiMargin = profile.alignRoiMargin,
+                                maxScaleDelta = profile.maxScaleDelta
+                            )
+                        }
                     }
                     if (!focusOk || !focusHybridTempFile.exists() || focusHybridTempFile.length() == 0L) {
                         _uiState.update {
@@ -717,22 +787,48 @@ class StackCamViewModel(application: Application) : AndroidViewModel(application
                     denoiseAvgIso = captureResult.sensorBundle.averageIso
                     mergeSucceeded = withContext(Dispatchers.Default) {
                         if (!NativeStacker.ensureLoaded()) return@withContext false
-                        NativeStacker.alignAndFocusStack(
-                            imagePaths = captureResult.framePaths.toTypedArray(),
-                            outputPath = mergedFile.absolutePath,
-                            imuHomographies = captureResult.imuHomographies,
-                            shakeScores = captureResult.shakeScores,
-                            frameWeights = frameWeights,
-                            deghostMaskPath = deghostMaskFile?.absolutePath,
-                            sessionPlanesDir = sessionPlanesDir.absolutePath,
-                            focusMapOutputPath = focusMapFile.absolutePath,
-                            workerThreads = deviceTier.workerThreads,
-                            highMemMode = deviceTier.isHighMemDevice,
-                            timingsOut = primaryTimings,
-                            noiseFloorScale = profile.noiseFloorScale,
-                            alignRoiMargin = profile.alignRoiMargin,
-                            maxScaleDelta = profile.maxScaleDelta
-                        )
+                        if (captureResult.yuvFrames.size >= 2) {
+                            val yArr = captureResult.yuvFrames.map { it.yBuffer }.toTypedArray()
+                            val uArr = captureResult.yuvFrames.map { it.uBuffer }.toTypedArray()
+                            val vArr = captureResult.yuvFrames.map { it.vBuffer }.toTypedArray()
+                            NativeStacker.alignAndFocusStackYuv(
+                                yBuffers = yArr,
+                                uBuffers = uArr,
+                                vBuffers = vArr,
+                                width = captureResult.yuvFrames[0].width,
+                                height = captureResult.yuvFrames[0].height,
+                                outputPath = mergedFile.absolutePath,
+                                imuHomographies = captureResult.imuHomographies,
+                                shakeScores = captureResult.shakeScores,
+                                frameWeights = frameWeights,
+                                deghostMaskPath = deghostMaskFile?.absolutePath,
+                                sessionPlanesDir = sessionPlanesDir.absolutePath,
+                                focusMapOutputPath = focusMapFile.absolutePath,
+                                workerThreads = deviceTier.workerThreads,
+                                highMemMode = deviceTier.isHighMemDevice,
+                                timingsOut = primaryTimings,
+                                noiseFloorScale = profile.noiseFloorScale,
+                                alignRoiMargin = profile.alignRoiMargin,
+                                maxScaleDelta = profile.maxScaleDelta
+                            )
+                        } else {
+                            NativeStacker.alignAndFocusStack(
+                                imagePaths = captureResult.framePaths.toTypedArray(),
+                                outputPath = mergedFile.absolutePath,
+                                imuHomographies = captureResult.imuHomographies,
+                                shakeScores = captureResult.shakeScores,
+                                frameWeights = frameWeights,
+                                deghostMaskPath = deghostMaskFile?.absolutePath,
+                                sessionPlanesDir = sessionPlanesDir.absolutePath,
+                                focusMapOutputPath = focusMapFile.absolutePath,
+                                workerThreads = deviceTier.workerThreads,
+                                highMemMode = deviceTier.isHighMemDevice,
+                                timingsOut = primaryTimings,
+                                noiseFloorScale = profile.noiseFloorScale,
+                                alignRoiMargin = profile.alignRoiMargin,
+                                maxScaleDelta = profile.maxScaleDelta
+                            )
+                        }
                     }
                 }
 
@@ -812,6 +908,7 @@ class StackCamViewModel(application: Application) : AndroidViewModel(application
                     Log.i(
                         "StackCamPerf",
                         "[$prefix] frames=${captureResult.framePaths.size} raw=${fullRawPaths.size} " +
+                            "yuvDirect=${captureResult.yuvFrames.isNotEmpty()} " +
                             "peak=${snapshot.isFocusPeakingEnabled} highMem=${deviceTier.isHighMemDevice} | " +
                             "cap=${captureMs}ms align=${alignMs}ms merge=${mergeMs}ms save=${saveMs}ms " +
                             "total=${captureMs + alignMs + mergeMs + saveMs}ms"

@@ -69,7 +69,10 @@ class MainActivity : ComponentActivity() {
             sensorProfile = cameraManager.activeSensorProfile,
             supportsHiResMode = cameraManager.supportsHiResMode,
             isHiResEnabled = cameraManager.isHiResEnabled,
-            hiResLabel = cameraManager.hiResSize?.let { "${it.width}×${it.height}" }
+            hiResLabel = cameraManager.hiResSize?.let { "${it.width}×${it.height}" },
+            lensFocalLengthMm = cameraManager.activeModule?.focalLengthMm ?: 6.9f,
+            lensAperture = cameraManager.lensAperture,
+            sensorDiagMm = cameraManager.sensorDiagMm
         )
 
         hasCameraPermission = isCameraPermissionGranted()
@@ -92,6 +95,7 @@ class MainActivity : ComponentActivity() {
                         onDeleteSession = viewModel::deleteSession,
                         onExportMergedCopy = viewModel::exportMergedCopy,
                         onExportRefocusedCopy = viewModel::exportRefocusedCopy,
+                        onExportFocusRackMp4 = viewModel::exportFocusRackMp4,
                         onOpenSystemGallery = ::openImageInGallery,
                         onTransientConsumed = viewModel::clearTransientState
                     )
@@ -145,7 +149,10 @@ class MainActivity : ComponentActivity() {
                                             sensorProfile = cameraManager.activeSensorProfile,
                                             supportsHiResMode = cameraManager.supportsHiResMode,
                                             isHiResEnabled = cameraManager.isHiResEnabled,
-                                            hiResLabel = cameraManager.hiResSize?.let { "${it.width}×${it.height}" }
+                                            hiResLabel = cameraManager.hiResSize?.let { "${it.width}×${it.height}" },
+                                            lensFocalLengthMm = switched.focalLengthMm,
+                                            lensAperture = cameraManager.lensAperture,
+                                            sensorDiagMm = cameraManager.sensorDiagMm
                                         )
                                     }
                                 }

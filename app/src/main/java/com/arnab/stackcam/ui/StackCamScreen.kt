@@ -3,7 +3,11 @@ package com.arnab.stackcam.ui
 import android.graphics.Bitmap
 import android.graphics.SurfaceTexture
 import android.util.Size
+import android.view.TextureView
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -116,6 +120,9 @@ fun StackCamScreen(
     onTransientConsumed: () -> Unit
 ) {
     val snackbarHostState = remember { SnackbarHostState() }
+    var isDraggingFocusSlider by remember { mutableStateOf(false) }
+    var lastTapNorm by remember { mutableStateOf(Offset(0.5f, 0.5f)) }
+    var textureViewRef by remember { mutableStateOf<TextureView?>(null) }
 
     LaunchedEffect(uiState.processingState) {
         when (val state = uiState.processingState) {
@@ -222,6 +229,10 @@ fun StackCamScreen(
                     previewSize = previewSize,
                     peakingBitmap = if (uiState.isFocusPeakingEnabled) peakingBitmap else null,
                     peakingTick = peakingTick,
+                    showLoupe = isDraggingFocusSlider && !uiState.isBusy,
+                    loupeCenterNorm = lastTapNorm,
+                    textureViewRef = textureViewRef,
+                    onTextureViewReady = { textureViewRef = it },
                     processingState = uiState.processingState,
                     availableModules = uiState.availableModules,
                     selectedModuleId = uiState.selectedModuleId,
@@ -229,7 +240,10 @@ fun StackCamScreen(
                     onSelectCameraModule = onSelectCameraModule,
                     onSurfaceAvailable = onSurfaceAvailable,
                     onSurfaceDestroyed = onSurfaceDestroyed,
-                    onTapToFocus = onTapToFocus,
+                    onTapToFocus = { x, y ->
+                        lastTapNorm = Offset(x, y)
+                        onTapToFocus(x, y)
+                    },
                     onRequestCameraPermission = onRequestCameraPermission
                 )
             }
@@ -244,7 +258,8 @@ fun StackCamScreen(
                 onFocusFrameCountChange = onFocusFrameCountChange,
                 onHdrEnabledChange = onHdrEnabledChange,
                 onEvStepChange = onEvStepChange,
-                onToggleRangePicker = onToggleRangePicker
+                onToggleRangePicker = onToggleRangePicker,
+                onFocusDragStateChange = { dragging -> isDraggingFocusSlider = dragging }
             )
 
             AnimatedVisibility(visible = uiState.rangePickerStep != RangePickerStep.OFF) {
@@ -652,6 +667,10 @@ private fun ViewfinderArea(
     previewSize: Size,
     peakingBitmap: Bitmap?,
     peakingTick: Int,
+    showLoupe: Boolean,
+    loupeCenterNorm: Offset,
+    textureViewRef: TextureView?,
+    onTextureViewReady: (TextureView) -> Unit,
     processingState: ProcessingState,
     availableModules: List<CameraModule>,
     selectedModuleId: String?,
@@ -663,6 +682,34 @@ private fun ViewfinderArea(
     onRequestCameraPermission: () -> Unit
 ) {
     var focusTapOffset by remember { mutableStateOf<Offset?>(null) }
+    var loupeBitmap by remember { mutableStateOf<Bitmap?>(null) }
+
+    LaunchedEffect(showLoupe, textureViewRef, loupeCenterNorm) {
+        if (!showLoupe) return@LaunchedEffect
+        while (showLoupe) {
+            val tv = textureViewRef
+            if (tv != null && tv.isAvailable && tv.width > 16 && tv.height > 16) {
+                val full = runCatching { tv.getBitmap(tv.width / 2, tv.height / 2) }.getOrNull()
+                if (full != null) {
+                    val patchW = (full.width / 2.5f).toInt().coerceIn(32, full.width)
+                    val patchH = (full.height / 2.5f).toInt().coerceIn(32, full.height)
+                    val side = kotlin.math.min(patchW, patchH)
+                    val cx = (loupeCenterNorm.x * full.width).toInt()
+                    val cy = (loupeCenterNorm.y * full.height).toInt()
+                    val left = (cx - side / 2).coerceIn(0, full.width - side)
+                    val top = (cy - side / 2).coerceIn(0, full.height - side)
+                    val crop = runCatching { Bitmap.createBitmap(full, left, top, side, side) }.getOrNull()
+                    if (crop != null) {
+                        val old = loupeBitmap
+                        loupeBitmap = crop
+                        if (old != null && old !== crop && !old.isRecycled) old.recycle()
+                    }
+                    full.recycle()
+                }
+            }
+            kotlinx.coroutines.delay(45L)
+        }
+    }
 
     LaunchedEffect(focusTapOffset) {
         if (focusTapOffset != null) {
@@ -683,7 +730,8 @@ private fun ViewfinderArea(
                 previewSize = previewSize,
                 modifier = Modifier.fillMaxSize(),
                 onSurfaceAvailable = onSurfaceAvailable,
-                onSurfaceDestroyed = onSurfaceDestroyed
+                onSurfaceDestroyed = onSurfaceDestroyed,
+                onTextureViewReady = onTextureViewReady
             )
 
             Canvas(
@@ -750,6 +798,54 @@ private fun ViewfinderArea(
                         radius = 3.dp.toPx(),
                         center = pt
                     )
+                }
+            }
+
+            // 2.5x circular Focus-Check Magnifier Loupe in top-right corner while dragging Near/Far sliders
+            AnimatedVisibility(
+                visible = showLoupe && loupeBitmap != null,
+                enter = fadeIn(tween(120)),
+                exit = fadeOut(tween(400)),
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(12.dp)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(112.dp)
+                        .clip(CircleShape)
+                        .border(2.dp, Color(0xFFFFB74D), CircleShape)
+                        .background(StackObsidian),
+                    contentAlignment = Alignment.Center
+                ) {
+                    val lb = loupeBitmap
+                    if (lb != null && !lb.isRecycled) {
+                        Image(
+                            bitmap = lb.asImageBitmap(),
+                            contentDescription = "2.5x focus magnifier",
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    }
+                    Canvas(modifier = Modifier.fillMaxSize()) {
+                        val c = Offset(size.width / 2f, size.height / 2f)
+                        drawLine(Color(0x99FFB74D), Offset(c.x - 10.dp.toPx(), c.y), Offset(c.x + 10.dp.toPx(), c.y), 1.5f)
+                        drawLine(Color(0x99FFB74D), Offset(c.x, c.y - 10.dp.toPx()), Offset(c.x, c.y + 10.dp.toPx()), 1.5f)
+                    }
+                    Surface(
+                        color = Color(0xAA0A0B0E),
+                        shape = RoundedCornerShape(4.dp),
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .padding(bottom = 6.dp)
+                    ) {
+                        Text(
+                            text = "2.5x",
+                            color = Color(0xFFFFCC80),
+                            style = MaterialTheme.typography.labelSmall,
+                            modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp)
+                        )
+                    }
                 }
             }
 
@@ -871,7 +967,8 @@ private fun UnifiedStackControlDrawer(
     onFocusFrameCountChange: (Int) -> Unit,
     onHdrEnabledChange: (Boolean) -> Unit,
     onEvStepChange: (Float) -> Unit,
-    onToggleRangePicker: () -> Unit
+    onToggleRangePicker: () -> Unit,
+    onFocusDragStateChange: (Boolean) -> Unit
 ) {
     val enabled = !uiState.isBusy
     val maxDiopter = max(0.1f, uiState.minFocusDistance)
@@ -932,7 +1029,11 @@ private fun UnifiedStackControlDrawer(
                 value = uiState.nearDiopter.coerceIn(0f, maxDiopter),
                 valueRange = 0f..maxDiopter,
                 enabled = enabled && uiState.minFocusDistance > 0f,
-                onValueChange = onNearDiopterChange
+                onValueChange = {
+                    onFocusDragStateChange(true)
+                    onNearDiopterChange(it)
+                },
+                onValueChangeFinished = { onFocusDragStateChange(false) }
             )
             LabeledSliderRow(
                 label = "Far Focus",
@@ -940,17 +1041,72 @@ private fun UnifiedStackControlDrawer(
                 value = uiState.farDiopter.coerceIn(0f, maxDiopter),
                 valueRange = 0f..maxDiopter,
                 enabled = enabled && uiState.minFocusDistance > 0f,
-                onValueChange = onFarDiopterChange
+                onValueChange = {
+                    onFocusDragStateChange(true)
+                    onFarDiopterChange(it)
+                },
+                onValueChangeFinished = { onFocusDragStateChange(false) }
             )
-            LabeledSliderRow(
-                label = "Frames",
-                valueText = "${uiState.focusFrameCount}",
-                value = uiState.focusFrameCount.toFloat(),
-                valueRange = 3f..15f,
-                steps = 11,
-                enabled = enabled,
-                onValueChange = { onFocusFrameCountChange(it.roundToInt()) }
-            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "Frames",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = StackTextSecondary,
+                    modifier = Modifier.width(52.dp)
+                )
+                val autoN = uiState.recommendedFocusFrameCount
+                Surface(
+                    shape = RoundedCornerShape(50),
+                    color = if (uiState.focusFrameCount == autoN) {
+                        MaterialTheme.colorScheme.primary.copy(alpha = 0.2f)
+                    } else {
+                        StackSurfaceVariant
+                    },
+                    modifier = Modifier
+                        .padding(end = 6.dp)
+                        .clip(RoundedCornerShape(50))
+                        .clickable(enabled = enabled && uiState.minFocusDistance > 0f) {
+                            onFocusFrameCountChange(autoN)
+                        }
+                ) {
+                    Text(
+                        text = "Auto ($autoN)",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = if (uiState.focusFrameCount == autoN) {
+                            MaterialTheme.colorScheme.primary
+                        } else {
+                            StackTextSecondary
+                        },
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                    )
+                }
+                Slider(
+                    value = uiState.focusFrameCount.toFloat(),
+                    onValueChange = { onFocusFrameCountChange(it.roundToInt()) },
+                    valueRange = 3f..15f,
+                    steps = 11,
+                    enabled = enabled,
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(34.dp),
+                    colors = SliderDefaults.colors(
+                        thumbColor = MaterialTheme.colorScheme.primary,
+                        activeTrackColor = MaterialTheme.colorScheme.primary,
+                        inactiveTrackColor = StackSurfaceVariant
+                    )
+                )
+                Text(
+                    text = "${uiState.focusFrameCount}",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = StackTextPrimary,
+                    textAlign = TextAlign.End,
+                    modifier = Modifier.width(30.dp)
+                )
+            }
 
             Row(
                 modifier = Modifier
@@ -998,7 +1154,8 @@ private fun LabeledSliderRow(
     valueRange: ClosedFloatingPointRange<Float>,
     enabled: Boolean,
     steps: Int = 0,
-    onValueChange: (Float) -> Unit
+    onValueChange: (Float) -> Unit,
+    onValueChangeFinished: (() -> Unit)? = null
 ) {
     Row(
         modifier = Modifier.fillMaxWidth(),
@@ -1013,6 +1170,7 @@ private fun LabeledSliderRow(
         Slider(
             value = value,
             onValueChange = onValueChange,
+            onValueChangeFinished = onValueChangeFinished,
             valueRange = valueRange,
             steps = steps,
             enabled = enabled,

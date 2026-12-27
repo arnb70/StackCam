@@ -118,6 +118,7 @@ fun SessionViewerScreen(
     onDeleteSession: (SessionRecord) -> Unit,
     onExportMergedCopy: (SessionRecord) -> Unit,
     onExportRefocusedCopy: (SessionRecord, Float) -> Unit,
+    onExportFocusRackMp4: (SessionRecord) -> Unit,
     onOpenSystemGallery: (Uri?) -> Unit,
     onTransientConsumed: () -> Unit
 ) {
@@ -659,23 +660,26 @@ fun SessionViewerScreen(
 
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
-                                    Text(
-                                        text = "Tap photo to jump to plane",
-                                        color = StackTextSecondary,
-                                        fontSize = 11.sp
-                                    )
+                                    OutlinedButton(
+                                        onClick = { onExportFocusRackMp4(activeRecord) },
+                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                        modifier = Modifier.weight(1f)
+                                    ) {
+                                        Text("Export Rack MP4", fontSize = 11.sp, maxLines = 1)
+                                    }
                                     Button(
                                         onClick = { onExportRefocusedCopy(activeRecord, animatedPlanePos) },
-                                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                        modifier = Modifier.weight(1f),
                                         colors = ButtonDefaults.buttonColors(
                                             containerColor = MaterialTheme.colorScheme.primary,
                                             contentColor = MaterialTheme.colorScheme.onPrimary
                                         )
                                     ) {
-                                        Text("Export Current Focus", fontSize = 12.sp)
+                                        Text("Export Focus JPG", fontSize = 11.sp, maxLines = 1)
                                     }
                                 }
                             }

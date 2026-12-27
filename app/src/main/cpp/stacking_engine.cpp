@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstring>
 #include <fstream>
 #include <string>
 #include <vector>
@@ -838,6 +839,12 @@ Java_com_arnab_stackcam_NativeStacker_alignAndFocusStack(
         lapScratch.release();
         lapAbsScratch.release();
 
+        if (!bestPlaneHalf.empty()) {
+            // Fast 5x5 median regularization removes isolated single-pixel focus speckles
+            // on flat walls and hair without blurring real object boundaries.
+            cv::medianBlur(bestPlaneHalf, bestPlaneHalf, 5);
+        }
+
         // Standard mode: write focus_map.png now (cropped uniformly if auto-crop active) and free immediately.
         // High-mem mode: hold bestPlaneHalf until merged.jpg finishes saving so merged.jpg returns faster.
         if (!highMemMode && !bestPlaneHalf.empty()) {
@@ -916,6 +923,14 @@ Java_com_arnab_stackcam_NativeStacker_alignAndFocusStack(
         cv::Mat edgeConfidence = magGate.mul(diffGate);
         magGate.release();
         diffGate.release();
+
+        // Piecewise-smooth 5x5 median regularization on confidence gate before softening
+        {
+            cv::Mat confU8;
+            edgeConfidence.convertTo(confU8, CV_8U, 255.0);
+            cv::medianBlur(confU8, confU8, 5);
+            confU8.convertTo(edgeConfidence, CV_32F, 1.0 / 255.0);
+        }
 
         // 3b. Soft confidence weights at 0.5x resolution + halo-tightening erosion near strong edges
         cv::Mat erodeKernel = cv::getStructuringElement(cv::MORPH_ELLIPSE, cv::Size(3, 3));
@@ -1045,13 +1060,32 @@ Java_com_arnab_stackcam_NativeStacker_alignAndFocusStack(
         baseMasks.clear();
         denomBase.release();
 
-        // 4. Normalize all frames to [0.0f, 1.0f], build safe Laplacian pyramids,
+        // 4. Photometric gain/color matching inside central valid ROI (clamped to [0.92, 1.08])
+        //    to eliminate residual indoor flicker or exposure drift across frames.
+        const int pMx = std::clamp(static_cast<int>(refSize.width * alignRoiMargin), 0, refSize.width / 3);
+        const int pMy = std::clamp(static_cast<int>(refSize.height * alignRoiMargin), 0, refSize.height / 3);
+        const cv::Rect photoRoi(pMx, pMy, refSize.width - 2 * pMx, refSize.height - 2 * pMy);
+        const cv::Scalar refMean = cv::mean(frames[bestRefIdx](photoRoi));
+        std::vector<cv::Scalar> frameGains(nFrames, cv::Scalar(1.0, 1.0, 1.0));
+        for (size_t i = 0; i < nFrames; ++i) {
+            if (i == bestRefIdx) continue;
+            const cv::Scalar fMean = cv::mean(frames[i](photoRoi));
+            double gb = (fMean[0] > 1.0) ? std::clamp(refMean[0] / fMean[0], 0.92, 1.08) : 1.0;
+            double gg = (fMean[1] > 1.0) ? std::clamp(refMean[1] / fMean[1], 0.92, 1.08) : 1.0;
+            double gr = (fMean[2] > 1.0) ? std::clamp(refMean[2] / fMean[2], 0.92, 1.08) : 1.0;
+            frameGains[i] = cv::Scalar(gb, gg, gr);
+        }
+
+        // 5. Normalize all frames to [0.0f, 1.0f], apply photometric gain, build safe Laplacian pyramids,
         //    re-normalize maskPyr[lvl] /= (sumAtLevel + 1e-6f) at every level, and blend.
         std::vector<cv::Mat> blendedPyr(static_cast<size_t>(kPyramidLevels));
         cv::Mat frameFScratch;
         cv::Mat normMaskLvlScratch;
         for (size_t i = 0; i < nFrames; ++i) {
             frames[i].convertTo(frameFScratch, CV_32FC3, 1.0 / 255.0);
+            if (i != bestRefIdx) {
+                cv::multiply(frameFScratch, frameGains[i], frameFScratch);
+            }
             if (!highMemMode) {
                 frames[i].release();
             }
@@ -1090,6 +1124,23 @@ Java_com_arnab_stackcam_NativeStacker_alignAndFocusStack(
         cv::Mat outputU8;
         result.convertTo(outputU8, CV_8UC3, 255.0);
         result.release();
+
+        // Subtle, halo-free luminance-only unsharp mask (sigma=1.0, amount=0.25 in YCrCb)
+        // to restore crisp micro-detail since ISP EDGE_MODE is OFF/MINIMAL during capture.
+        {
+            cv::Mat ycrcb;
+            cv::cvtColor(outputU8, ycrcb, cv::COLOR_BGR2YCrCb);
+            std::vector<cv::Mat> ch(3);
+            cv::split(ycrcb, ch);
+            cv::Mat yF, yBlur, ySharp;
+            ch[0].convertTo(yF, CV_32F);
+            cv::GaussianBlur(yF, yBlur, cv::Size(0, 0), 1.0);
+            ySharp = yF + (yF - yBlur) * 0.25f;
+            cv::min(cv::max(ySharp, 0.0f), 255.0f, ySharp);
+            ySharp.convertTo(ch[0], CV_8U);
+            cv::merge(ch, ycrcb);
+            cv::cvtColor(ycrcb, outputU8, cv::COLOR_YCrCb2BGR);
+        }
         const long long mergeMs = elapsedMs(tMerge);
         LOGI("[FocusStack] merge (adaptive [0,1] %d-level Laplacian pyramid, threads=%d): %lld ms",
              kPyramidLevels, workerThreads, mergeMs);
@@ -1158,6 +1209,492 @@ Java_com_arnab_stackcam_NativeStacker_alignAndFocusStack(
         return JNI_FALSE;
     } catch (const std::exception& e) {
         LOGE("Std exception in alignAndFocusStack: %s", e.what());
+        return JNI_FALSE;
+    }
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_arnab_stackcam_NativeStacker_alignAndFocusStackYuv(
+    JNIEnv* env,
+    jobject /* thiz */,
+    jobjectArray yBuffersArray,
+    jobjectArray uBuffersArray,
+    jobjectArray vBuffersArray,
+    jint widthJni,
+    jint heightJni,
+    jstring outputPath,
+    jfloatArray imuHomographiesArray,
+    jfloatArray shakeScoresArray,
+    jfloatArray frameWeightsArray,
+    jstring deghostMaskPathJni,
+    jstring sessionPlanesDirJni,
+    jstring focusMapOutputPathJni,
+    jint workerThreadsJni,
+    jboolean highMemModeJni,
+    jlongArray timingsOutJni,
+    jfloat noiseFloorScaleJni,
+    jfloat alignRoiMarginJni,
+    jfloat maxScaleDeltaJni
+) {
+    const auto tTotal = Clock::now();
+    try {
+        const int workerThreads = std::clamp(static_cast<int>(workerThreadsJni), 2, 6);
+        const bool highMemMode = (highMemModeJni == JNI_TRUE);
+        const float noiseFloorScale = std::clamp(static_cast<float>(noiseFloorScaleJni), 0.4f, 3.0f);
+        const double alignRoiMargin = std::clamp(static_cast<double>(alignRoiMarginJni), 0.05, 0.30);
+        const double maxScaleDelta = std::clamp(static_cast<double>(maxScaleDeltaJni), 0.04, 0.20);
+        const int w = static_cast<int>(widthJni);
+        const int h = static_cast<int>(heightJni);
+        cv::setNumThreads(workerThreads);
+
+        if (yBuffersArray == nullptr || uBuffersArray == nullptr || vBuffersArray == nullptr || w < 16 || h < 16) {
+            return JNI_FALSE;
+        }
+        const jsize count = env->GetArrayLength(yBuffersArray);
+        if (count < 2) return JNI_FALSE;
+        const size_t nFrames = static_cast<size_t>(count);
+
+        const std::string outPath = jstringToStdString(env, outputPath);
+        const std::vector<float> imuH = jfloatArrayToVector(env, imuHomographiesArray);
+        const std::vector<float> shakeScores = jfloatArrayToVector(env, shakeScoresArray);
+        const std::vector<float> frameWeights = jfloatArrayToVector(env, frameWeightsArray);
+        const std::string deghostMaskPath = jstringToStdString(env, deghostMaskPathJni);
+        const std::string sessionPlanesDir = jstringToStdString(env, sessionPlanesDirJni);
+        const std::string focusMapOutputPath = jstringToStdString(env, focusMapOutputPathJni);
+
+        LOGI("[FocusStackYUV] start: frames=%zu (%dx%d) threads=%d highMem=%d noise=%.2f roi=%.2f scale=%.2f",
+             nFrames, w, h, workerThreads, highMemMode ? 1 : 0, noiseFloorScale, alignRoiMargin, maxScaleDelta);
+
+        const auto tLoad = Clock::now();
+        const cv::Size refSize(w, h);
+        std::vector<cv::Mat> yPlanes(nFrames);
+        std::vector<const unsigned char*> uPtrs(nFrames, nullptr);
+        std::vector<const unsigned char*> vPtrs(nFrames, nullptr);
+        const size_t yBytes = static_cast<size_t>(w) * static_cast<size_t>(h);
+        const size_t uvBytes = static_cast<size_t>(w / 2) * static_cast<size_t>(h / 2);
+
+        for (size_t i = 0; i < nFrames; ++i) {
+            jobject yObj = env->GetObjectArrayElement(yBuffersArray, static_cast<jsize>(i));
+            jobject uObj = env->GetObjectArrayElement(uBuffersArray, static_cast<jsize>(i));
+            jobject vObj = env->GetObjectArrayElement(vBuffersArray, static_cast<jsize>(i));
+            auto* yPtr = static_cast<unsigned char*>(yObj ? env->GetDirectBufferAddress(yObj) : nullptr);
+            auto* uPtr = static_cast<unsigned char*>(uObj ? env->GetDirectBufferAddress(uObj) : nullptr);
+            auto* vPtr = static_cast<unsigned char*>(vObj ? env->GetDirectBufferAddress(vObj) : nullptr);
+            if (yObj) env->DeleteLocalRef(yObj);
+            if (uObj) env->DeleteLocalRef(uObj);
+            if (vObj) env->DeleteLocalRef(vObj);
+            if (yPtr == nullptr || uPtr == nullptr || vPtr == nullptr) {
+                LOGE("[FocusStackYUV] Null DirectByteBuffer address at frame %zu", i);
+                return JNI_FALSE;
+            }
+            // Zero-copy view of Y plane directly as grayscale
+            yPlanes[i] = cv::Mat(h, w, CV_8UC1, yPtr);
+            uPtrs[i] = uPtr;
+            vPtrs[i] = vPtr;
+        }
+        const long long loadMs = elapsedMs(tLoad);
+
+        const size_t refIdx = nFrames / 2;
+        const bool hasImu = (imuH.size() == nFrames * 9);
+        const bool hasShake = (shakeScores.size() == nFrames);
+        const bool hasFrameWeights = (frameWeights.size() == nFrames);
+        size_t bestRefIdx = refIdx;
+        if (hasFrameWeights) {
+            float bestW = -1.0f;
+            for (size_t i = 0; i < nFrames; ++i) {
+                if (frameWeights[i] > bestW) { bestW = frameWeights[i]; bestRefIdx = i; }
+            }
+        }
+
+        // 2. Align using direct Y-plane grayscale (ZERO cv::cvtColor BGR2GRAY!)
+        const auto tAlign = Clock::now();
+        constexpr int kMaxAlignWidth = 1280;
+        const double scaleFactor = (w > kMaxAlignWidth)
+            ? static_cast<double>(kMaxAlignWidth) / static_cast<double>(w)
+            : 1.0;
+
+        auto makeYSmall = [&](const cv::Mat& yFull) -> cv::Mat {
+            if (scaleFactor < 0.999) {
+                cv::Mat small;
+                cv::resize(yFull, small, cv::Size(), scaleFactor, scaleFactor, cv::INTER_AREA);
+                return small;
+            }
+            return yFull;
+        };
+
+        cv::Ptr<cv::ORB> orb = cv::ORB::create(1500);
+        cv::Ptr<cv::BFMatcher> matcher = cv::BFMatcher::create(cv::NORM_HAMMING, false);
+        std::vector<cv::Mat> cumulativeAffine(nFrames);
+        cumulativeAffine[refIdx] = cv::Mat::eye(3, 3, CV_64F);
+
+        cv::Mat prevSmall = makeYSmall(yPlanes[refIdx]);
+        for (size_t i = refIdx + 1; i < nFrames; ++i) {
+            cv::Mat currSmall = makeYSmall(yPlanes[i]);
+            AlignTransformResult pair = alignPairTransform(
+                prevSmall, currSmall, refSize, scaleFactor, orb, matcher, alignRoiMargin, maxScaleDelta
+            );
+            cumulativeAffine[i] = cumulativeAffine[i - 1] * pair.matrix3x3;
+            prevSmall = std::move(currSmall);
+        }
+        prevSmall.release();
+
+        if (refIdx > 0) {
+            cv::Mat nextSmall = makeYSmall(yPlanes[refIdx]);
+            for (size_t step = refIdx; step-- > 0;) {
+                cv::Mat currSmall = makeYSmall(yPlanes[step]);
+                AlignTransformResult pair = alignPairTransform(
+                    nextSmall, currSmall, refSize, scaleFactor, orb, matcher, alignRoiMargin, maxScaleDelta
+                );
+                cumulativeAffine[step] = cumulativeAffine[step + 1] * pair.matrix3x3;
+                nextSmall = std::move(currSmall);
+            }
+            nextSmall.release();
+        }
+
+        // Convert I420 -> BGR once and apply single final warpAffine per frame
+        int invalidMarginX = 0, invalidMarginY = 0;
+        int cropLeft = 0, cropTop = 0, cropRight = w, cropBottom = h;
+        bool anyWarped = false;
+        std::vector<cv::Mat> frames(nFrames);
+        cv::Mat i420Scratch(h + h / 2, w, CV_8UC1);
+
+        for (size_t i = 0; i < nFrames; ++i) {
+            std::memcpy(i420Scratch.data, yPlanes[i].data, yBytes);
+            std::memcpy(i420Scratch.data + yBytes, uPtrs[i], uvBytes);
+            std::memcpy(i420Scratch.data + yBytes + uvBytes, vPtrs[i], uvBytes);
+            cv::Mat bgr;
+            cv::cvtColor(i420Scratch, bgr, cv::COLOR_YUV2BGR_I420);
+
+            if (i != refIdx) {
+                double cs = 1.0, ca = 0.0, tx = 0.0, ty = 0.0;
+                const double cumScaleMargin = std::min(0.25, maxScaleDelta * 1.4);
+                if (checkAffineBounds(cumulativeAffine[i], refSize,
+                                      1.0 - cumScaleMargin, 1.0 + cumScaleMargin, 8.0, 0.12,
+                                      cs, ca, tx, ty)) {
+                    const cv::Mat& m = cumulativeAffine[i];
+                    const double fw = static_cast<double>(w - 1);
+                    const double fh = static_cast<double>(h - 1);
+                    auto mapPt = [&](double x, double y) -> cv::Point2d {
+                        return cv::Point2d(
+                            m.at<double>(0, 0) * x + m.at<double>(0, 1) * y + m.at<double>(0, 2),
+                            m.at<double>(1, 0) * x + m.at<double>(1, 1) * y + m.at<double>(1, 2)
+                        );
+                    };
+                    const cv::Point2d tl = mapPt(0.0, 0.0), tr = mapPt(fw, 0.0);
+                    const cv::Point2d bl = mapPt(0.0, fh), br = mapPt(fw, fh);
+                    const double leftIn = std::max({0.0, tl.x, bl.x});
+                    const double rightIn = std::max({0.0, fw - tr.x, fw - br.x});
+                    const double topIn = std::max({0.0, tl.y, tr.y});
+                    const double botIn = std::max({0.0, fh - bl.y, fh - br.y});
+                    invalidMarginX = std::max(invalidMarginX, static_cast<int>(std::ceil(std::max(leftIn, rightIn))));
+                    invalidMarginY = std::max(invalidMarginY, static_cast<int>(std::ceil(std::max(topIn, botIn))));
+                    cropLeft = std::max(cropLeft, static_cast<int>(std::ceil(leftIn)));
+                    cropTop = std::max(cropTop, static_cast<int>(std::ceil(topIn)));
+                    cropRight = std::min(cropRight, w - static_cast<int>(std::ceil(rightIn)));
+                    cropBottom = std::min(cropBottom, h - static_cast<int>(std::ceil(botIn)));
+                    anyWarped = true;
+
+                    cv::Mat m2x3, warped;
+                    m(cv::Rect(0, 0, 3, 2)).convertTo(m2x3, CV_64F);
+                    cv::warpAffine(bgr, warped, m2x3, refSize, cv::INTER_LINEAR,
+                                   (cs >= 1.0) ? cv::BORDER_REPLICATE : cv::BORDER_REFLECT_101);
+                    bgr = std::move(warped);
+                    // Also warp Y plane directly for zero-BGR2GRAY Laplacian scoring below
+                    cv::Mat yWarped;
+                    cv::warpAffine(yPlanes[i], yWarped, m2x3, refSize, cv::INTER_LINEAR,
+                                   (cs >= 1.0) ? cv::BORDER_REPLICATE : cv::BORDER_REFLECT_101);
+                    yPlanes[i] = std::move(yWarped);
+                }
+            }
+            frames[i] = std::move(bgr);
+        }
+        i420Scratch.release();
+        cumulativeAffine.clear();
+
+        invalidMarginX = std::min(invalidMarginX, w / 8);
+        invalidMarginY = std::min(invalidMarginY, h / 8);
+        cv::Rect validCropRect(0, 0, w, h);
+        bool useAutoCrop = false;
+        if (anyWarped) {
+            constexpr int kPad = 4;
+            if (cropLeft > 0) cropLeft += kPad;
+            if (cropTop > 0) cropTop += kPad;
+            if (cropRight < w) cropRight -= kPad;
+            if (cropBottom < h) cropBottom -= kPad;
+            cropLeft = std::clamp(cropLeft, 0, w - 1);
+            cropTop = std::clamp(cropTop, 0, h - 1);
+            cropRight = std::clamp(cropRight, cropLeft + 1, w);
+            cropBottom = std::clamp(cropBottom, cropTop + 1, h);
+            const double areaRatio = (static_cast<double>(cropRight - cropLeft) * (cropBottom - cropTop)) /
+                                     (static_cast<double>(w) * h);
+            if (areaRatio >= 0.75 && (cropRight - cropLeft < w || cropBottom - cropTop < h)) {
+                validCropRect = cv::Rect(cropLeft, cropTop, cropRight - cropLeft, cropBottom - cropTop);
+                useAutoCrop = true;
+            }
+        }
+        const long long alignMs = elapsedMs(tAlign);
+
+        // Dump planes sequentially on Standard RAM before merge
+        long long seqDumpMs = 0;
+        if (!highMemMode && !sessionPlanesDir.empty()) {
+            const auto tDump = Clock::now();
+            std::vector<int> pParams = {cv::IMWRITE_JPEG_QUALITY, 95};
+            char nameBuf[64];
+            for (size_t i = 0; i < nFrames; ++i) {
+                std::snprintf(nameBuf, sizeof(nameBuf), "/plane_%02zu.jpg", i);
+                cv::imwrite(sessionPlanesDir + nameBuf, useAutoCrop ? frames[i](validCropRect) : frames[i], pParams);
+            }
+            seqDumpMs = elapsedMs(tDump);
+        }
+
+        // 3. Direct Y-plane 0.5x Laplacian sharpness scoring + 5x5 median regularization
+        const auto tMerge = Clock::now();
+        int kPyramidLevels = 4;
+        while (kPyramidLevels < 6 && (std::min(w, h) >> kPyramidLevels) >= 64) ++kPyramidLevels;
+        const cv::Size scoreSize(std::max(1, w / 2), std::max(1, h / 2));
+        const int halfMx = invalidMarginX / 2, halfMy = invalidMarginY / 2;
+        std::vector<cv::Mat> scoreMaps(nFrames);
+        cv::Mat maxScore(scoreSize, CV_32F, cv::Scalar(-1.0f));
+        cv::Mat minScore(scoreSize, CV_32F, cv::Scalar(1e30f));
+        cv::Mat bestPlaneHalf;
+        if (!focusMapOutputPath.empty()) {
+            bestPlaneHalf = cv::Mat(scoreSize, CV_8U, cv::Scalar(static_cast<unsigned char>(bestRefIdx)));
+        }
+
+        cv::Mat grayHalfS, lapS, lapAbsS;
+        for (size_t i = 0; i < nFrames; ++i) {
+            const float motionW = hasShake ? computeMotionQualityWeight(shakeScores[i]) : 1.0f;
+            const float sensorW = hasFrameWeights ? std::max(0.25f, frameWeights[i]) : 1.0f;
+            cv::Mat scoreMap;
+            cv::resize(yPlanes[i], grayHalfS, scoreSize, 0, 0, cv::INTER_AREA);
+            cv::GaussianBlur(grayHalfS, grayHalfS, cv::Size(5, 5), 1.5);
+            cv::Laplacian(grayHalfS, lapS, CV_32F, 3);
+            cv::absdiff(lapS, cv::Scalar::all(0.0f), lapAbsS);
+            cv::GaussianBlur(lapAbsS, scoreMap, cv::Size(21, 21), 5.0);
+            const float prior = motionW * sensorW;
+            if (prior < 0.999f) scoreMap *= prior;
+            if (i != refIdx && (halfMx > 0 || halfMy > 0)) {
+                if (halfMy > 0) {
+                    scoreMap.rowRange(0, halfMy).setTo(0.0f);
+                    scoreMap.rowRange(scoreSize.height - halfMy, scoreSize.height).setTo(0.0f);
+                }
+                if (halfMx > 0) {
+                    scoreMap.colRange(0, halfMx).setTo(0.0f);
+                    scoreMap.colRange(scoreSize.width - halfMx, scoreSize.width).setTo(0.0f);
+                }
+            }
+            if (!bestPlaneHalf.empty()) {
+                cv::Mat better;
+                cv::compare(scoreMap, maxScore, better, cv::CMP_GT);
+                bestPlaneHalf.setTo(cv::Scalar(static_cast<unsigned char>(i)), better);
+            }
+            cv::max(maxScore, scoreMap, maxScore);
+            cv::min(minScore, scoreMap, minScore);
+            scoreMaps[i] = std::move(scoreMap);
+        }
+        grayHalfS.release();
+        lapS.release();
+        lapAbsS.release();
+        yPlanes.clear();
+
+        if (!bestPlaneHalf.empty()) cv::medianBlur(bestPlaneHalf, bestPlaneHalf, 5);
+        if (!highMemMode && !bestPlaneHalf.empty()) {
+            cv::Rect mc(0, 0, bestPlaneHalf.cols, bestPlaneHalf.rows);
+            if (useAutoCrop) {
+                mc = cv::Rect(
+                    std::clamp(validCropRect.x / 2, 0, bestPlaneHalf.cols - 1),
+                    std::clamp(validCropRect.y / 2, 0, bestPlaneHalf.rows - 1),
+                    std::clamp(validCropRect.width / 2, 1, bestPlaneHalf.cols - validCropRect.x / 2),
+                    std::clamp(validCropRect.height / 2, 1, bestPlaneHalf.rows - validCropRect.y / 2)
+                );
+            }
+            cv::imwrite(focusMapOutputPath, bestPlaneHalf(mc));
+            bestPlaneHalf.release();
+        }
+
+        // Adaptive noise floor + 5x5 median-regularized edgeConfidence
+        std::vector<float> sampled;
+        for (int y = 0; y < scoreSize.height; y += 4) {
+            const float* r = maxScore.ptr<float>(y);
+            for (int x = 0; x < scoreSize.width; x += 4) sampled.push_back(r[x]);
+        }
+        float p90 = 1.0f;
+        if (!sampled.empty()) {
+            const size_t idx = std::min(sampled.size() - 1, static_cast<size_t>(sampled.size() * 0.90));
+            std::nth_element(sampled.begin(), sampled.begin() + static_cast<std::ptrdiff_t>(idx), sampled.end());
+            p90 = sampled[idx];
+        }
+        const float noiseFloor = std::max(1.0f, 0.08f * noiseFloorScale * p90);
+        const float flatThr = std::max(0.5f, 0.04f * noiseFloorScale * p90);
+        const float invTemp = 1.0f / std::max(0.5f, 0.10f * p90);
+        const float uniformW = 1.0f / static_cast<float>(nFrames);
+
+        cv::Mat magGate = (maxScore - noiseFloor) * (1.0f / std::max(noiseFloor, 1e-4f));
+        cv::min(cv::max(magGate, 0.0f), 1.0f, magGate);
+        cv::Mat diffGate = ((maxScore - minScore) - flatThr) * (1.0f / std::max(flatThr, 1e-4f));
+        cv::min(cv::max(diffGate, 0.0f), 1.0f, diffGate);
+        cv::Mat edgeConfidence = magGate.mul(diffGate);
+        {
+            cv::Mat cU8;
+            edgeConfidence.convertTo(cU8, CV_8U, 255.0);
+            cv::medianBlur(cU8, cU8, 5);
+            cU8.convertTo(edgeConfidence, CV_32F, 1.0 / 255.0);
+        }
+
+        std::vector<cv::Mat> rawWeightsHalf(nFrames);
+        cv::Mat rawSumHalf(scoreSize, CV_32F, cv::Scalar(0.0f));
+        for (size_t i = 0; i < nFrames; ++i) {
+            cv::Mat shifted = (scoreMaps[i] - maxScore) * invTemp;
+            scoreMaps[i].release();
+            cv::max(shifted, -30.0f, shifted);
+            cv::Mat conf;
+            cv::exp(shifted, conf);
+            rawSumHalf += conf;
+            rawWeightsHalf[i] = std::move(conf);
+        }
+        cv::Mat invRawSumHalf;
+        cv::divide(1.0f, rawSumHalf + 1e-6f, invRawSumHalf);
+
+        cv::Mat movingMaskF;
+        if (!deghostMaskPath.empty()) {
+            cv::Mat mg = cv::imread(deghostMaskPath, cv::IMREAD_GRAYSCALE);
+            if (!mg.empty()) {
+                cv::resize(mg, mg, refSize, 0, 0, cv::INTER_LINEAR);
+                mg.convertTo(movingMaskF, CV_32F, 1.0 / 255.0);
+            }
+        }
+
+        std::vector<cv::Mat> baseMasks(nFrames);
+        cv::Mat weightSum(refSize, CV_32F, cv::Scalar(0.0f));
+        cv::Mat flatW = (1.0f - edgeConfidence) * uniformW;
+        for (size_t i = 0; i < nFrames; ++i) {
+            cv::Mat rawHalf = flatW + edgeConfidence.mul(rawWeightsHalf[i].mul(invRawSumHalf));
+            rawWeightsHalf[i].release();
+            cv::Mat gs, bs;
+            cv::GaussianBlur(rawHalf, gs, cv::Size(21, 21), 5.0);
+            cv::bilateralFilter(rawHalf, bs, 9, 0.25, 7.0);
+            cv::Mat halfM = gs.mul(1.0f - edgeConfidence) + bs.mul(edgeConfidence);
+            cv::Mat fullM;
+            cv::resize(halfM, fullM, refSize, 0, 0, cv::INTER_LINEAR);
+            if (!movingMaskF.empty()) {
+                fullM = fullM.mul(1.0f - movingMaskF) + movingMaskF * ((i == bestRefIdx) ? 1.0f : 0.0f);
+            }
+            weightSum += fullM;
+            baseMasks[i] = std::move(fullM);
+        }
+        cv::Mat denomBase = weightSum + 1e-6f;
+
+        std::vector<std::vector<cv::Mat>> maskPyrs(nFrames);
+        std::vector<cv::Mat> levelWeightSum(static_cast<size_t>(kPyramidLevels));
+        for (size_t i = 0; i < nFrames; ++i) {
+            cv::Mat nm;
+            cv::divide(baseMasks[i], denomBase, nm);
+            baseMasks[i].release();
+            maskPyrs[i] = buildGaussianPyramid(nm, kPyramidLevels);
+            for (int lvl = 0; lvl < kPyramidLevels; ++lvl) {
+                if (levelWeightSum[lvl].empty()) levelWeightSum[lvl] = maskPyrs[i][lvl].clone();
+                else levelWeightSum[lvl] += maskPyrs[i][lvl];
+            }
+        }
+
+        // Photometric gain/color matching in central valid ROI [0.92, 1.08]
+        const int pMx = std::clamp(static_cast<int>(w * alignRoiMargin), 0, w / 3);
+        const int pMy = std::clamp(static_cast<int>(h * alignRoiMargin), 0, h / 3);
+        const cv::Rect photoRoi(pMx, pMy, w - 2 * pMx, h - 2 * pMy);
+        const cv::Scalar refMean = cv::mean(frames[bestRefIdx](photoRoi));
+        std::vector<cv::Scalar> gains(nFrames, cv::Scalar(1.0, 1.0, 1.0));
+        for (size_t i = 0; i < nFrames; ++i) {
+            if (i == bestRefIdx) continue;
+            const cv::Scalar fm = cv::mean(frames[i](photoRoi));
+            gains[i] = cv::Scalar(
+                (fm[0] > 1.0) ? std::clamp(refMean[0] / fm[0], 0.92, 1.08) : 1.0,
+                (fm[1] > 1.0) ? std::clamp(refMean[1] / fm[1], 0.92, 1.08) : 1.0,
+                (fm[2] > 1.0) ? std::clamp(refMean[2] / fm[2], 0.92, 1.08) : 1.0
+            );
+        }
+
+        std::vector<cv::Mat> blendedPyr(static_cast<size_t>(kPyramidLevels));
+        cv::Mat frameFS, normMS;
+        for (size_t i = 0; i < nFrames; ++i) {
+            frames[i].convertTo(frameFS, CV_32FC3, 1.0 / 255.0);
+            if (i != bestRefIdx) cv::multiply(frameFS, gains[i], frameFS);
+            if (!highMemMode) frames[i].release();
+            std::vector<cv::Mat> lapPyr = buildLaplacianPyramidSafe(frameFS, kPyramidLevels);
+            for (int lvl = 0; lvl < kPyramidLevels; ++lvl) {
+                cv::divide(maskPyrs[i][lvl], levelWeightSum[lvl] + 1e-6f, normMS);
+                maskPyrs[i][lvl].release();
+                cv::Mat weighted = multiplyMask3C(lapPyr[lvl], normMS);
+                if (blendedPyr[lvl].empty()) blendedPyr[lvl] = std::move(weighted);
+                else blendedPyr[lvl] += weighted;
+            }
+        }
+        cv::Mat result = reconstructLaplacianPyramidSafe(blendedPyr);
+        result = cv::min(cv::max(result, 0.0f), 1.0f);
+        cv::Mat outputU8;
+        result.convertTo(outputU8, CV_8UC3, 255.0);
+
+        // Final subtle luminance-only unsharp mask (sigma=1.0, amount=0.25)
+        {
+            cv::Mat ycrcb;
+            cv::cvtColor(outputU8, ycrcb, cv::COLOR_BGR2YCrCb);
+            std::vector<cv::Mat> ch(3);
+            cv::split(ycrcb, ch);
+            cv::Mat yF, yBlur, ySharp;
+            ch[0].convertTo(yF, CV_32F);
+            cv::GaussianBlur(yF, yBlur, cv::Size(0, 0), 1.0);
+            ySharp = yF + (yF - yBlur) * 0.25f;
+            cv::min(cv::max(ySharp, 0.0f), 255.0f, ySharp);
+            ySharp.convertTo(ch[0], CV_8U);
+            cv::merge(ch, ycrcb);
+            cv::cvtColor(ycrcb, outputU8, cv::COLOR_YCrCb2BGR);
+        }
+        const long long mergeMs = elapsedMs(tMerge);
+
+        const auto tSave = Clock::now();
+        const bool saved = saveJpeg96(outPath, useAutoCrop ? outputU8(validCropRect) : outputU8);
+        const long long mergedSaveMs = elapsedMs(tSave);
+        long long postDumpMs = 0;
+
+        if (highMemMode && !sessionPlanesDir.empty()) {
+            const auto tDump = Clock::now();
+            const std::vector<int> pParams = {cv::IMWRITE_JPEG_QUALITY, 95};
+            cv::parallel_for_(cv::Range(0, static_cast<int>(nFrames)), [&](const cv::Range& range) {
+                char nameBuf[64];
+                for (int idx = range.start; idx < range.end; ++idx) {
+                    std::snprintf(nameBuf, sizeof(nameBuf), "/plane_%02d.jpg", idx);
+                    const cv::Mat& src = frames[static_cast<size_t>(idx)];
+                    cv::imwrite(sessionPlanesDir + nameBuf, useAutoCrop ? src(validCropRect) : src, pParams);
+                }
+            });
+            postDumpMs += elapsedMs(tDump);
+        }
+        frames.clear();
+        if (!bestPlaneHalf.empty()) {
+            const auto tMap = Clock::now();
+            cv::Rect mc(0, 0, bestPlaneHalf.cols, bestPlaneHalf.rows);
+            if (useAutoCrop) {
+                mc = cv::Rect(
+                    std::clamp(validCropRect.x / 2, 0, bestPlaneHalf.cols - 1),
+                    std::clamp(validCropRect.y / 2, 0, bestPlaneHalf.rows - 1),
+                    std::clamp(validCropRect.width / 2, 1, bestPlaneHalf.cols - validCropRect.x / 2),
+                    std::clamp(validCropRect.height / 2, 1, bestPlaneHalf.rows - validCropRect.y / 2)
+                );
+            }
+            cv::imwrite(focusMapOutputPath, bestPlaneHalf(mc));
+            postDumpMs += elapsedMs(tMap);
+        }
+
+        const long long totalSaveMs = mergedSaveMs + seqDumpMs + postDumpMs;
+        writeTimingsOut(env, timingsOutJni, loadMs, alignMs, mergeMs, totalSaveMs);
+        PERFI("[FocusStackYUV] frames=%zu threads=%d highMem=%d crop=%d | load=%lldms align=%lldms merge=%lldms save=%lldms total=%lldms",
+              nFrames, workerThreads, highMemMode ? 1 : 0, useAutoCrop ? 1 : 0,
+              loadMs, alignMs, mergeMs, totalSaveMs, elapsedMs(tTotal));
+        return saved ? JNI_TRUE : JNI_FALSE;
+    } catch (const cv::Exception& e) {
+        LOGE("OpenCV exception in alignAndFocusStackYuv: %s", e.what());
+        return JNI_FALSE;
+    } catch (const std::exception& e) {
+        LOGE("Std exception in alignAndFocusStackYuv: %s", e.what());
         return JNI_FALSE;
     }
 }

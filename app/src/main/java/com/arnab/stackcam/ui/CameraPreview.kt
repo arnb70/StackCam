@@ -16,12 +16,14 @@ fun CameraPreview(
     previewSize: Size,
     modifier: Modifier = Modifier,
     onSurfaceAvailable: (SurfaceTexture) -> Unit,
-    onSurfaceDestroyed: () -> Unit
+    onSurfaceDestroyed: () -> Unit,
+    onTextureViewReady: ((TextureView) -> Unit)? = null
 ) {
     AndroidView(
         modifier = modifier,
         factory = { context ->
             TextureView(context).apply {
+                onTextureViewReady?.invoke(this)
                 surfaceTextureListener = object : TextureView.SurfaceTextureListener {
                     override fun onSurfaceTextureAvailable(
                         surface: SurfaceTexture,

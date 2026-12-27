@@ -87,7 +87,8 @@ data class BracketCaptureResult(
     val hybridImuHomographies: FloatArray? = null,
     val hybridShakeScores: FloatArray? = null,
     val hybridSensorBundle: SensorFusionBundle? = null,
-    val sessionRawFiles: List<String> = emptyList()
+    val sessionRawFiles: List<String> = emptyList(),
+    val yuvFrames: List<YuvFrameBuffer> = emptyList()
 )
 
 /**
@@ -168,6 +169,22 @@ class Camera2BracketingManager(private val context: Context) {
     var hiResSize: Size? = null
         private set
     var isHiResEnabled: Boolean = false
+        private set
+    var supportsEdgeOff: Boolean = false
+        private set
+    var supportsEdgeMinimal: Boolean = false
+        private set
+    var supportsNrMinimal: Boolean = false
+        private set
+    var supportsNrHighQuality: Boolean = false
+        private set
+    var supportsAntibanding50Hz: Boolean = false
+        private set
+    var supportsAntibandingAuto: Boolean = false
+        private set
+    var lensAperture: Float = 1.8f
+        private set
+    var sensorDiagMm: Float = 12.0f
         private set
     private var defaultCaptureSize: Size = Size(4000, 3000)
     private var captureSession: CameraCaptureSession? = null
@@ -257,6 +274,8 @@ class Camera2BracketingManager(private val context: Context) {
     private var activeSingleFrameDeferred: CompletableDeferred<String?>? = null
     private var activeBurstDeferred: CompletableDeferred<List<String>>? = null
     private var activeCacheDir: File? = null
+    private val captureYuvDirect = AtomicBoolean(false)
+    private val activeYuvFrames = java.util.Collections.synchronizedList(mutableListOf<YuvFrameBuffer>())
 
     // Thread-safe RAW_SENSOR <-> TotalCaptureResult pairing by SENSOR_TIMESTAMP
     private val pendingRawResults = ConcurrentHashMap<Long, TotalCaptureResult>()
@@ -513,6 +532,26 @@ class Camera2BracketingManager(private val context: Context) {
 
         val abModes = chars.get(CameraCharacteristics.COLOR_CORRECTION_AVAILABLE_ABERRATION_MODES) ?: IntArray(0)
         supportsAberrationHq = abModes.contains(CameraCharacteristics.COLOR_CORRECTION_ABERRATION_MODE_HIGH_QUALITY)
+
+        val edgeModes = chars.get(CameraCharacteristics.EDGE_AVAILABLE_EDGE_MODES) ?: IntArray(0)
+        supportsEdgeOff = edgeModes.contains(CameraCharacteristics.EDGE_MODE_OFF)
+        supportsEdgeMinimal = edgeModes.contains(CameraCharacteristics.EDGE_MODE_FAST)
+
+        val nrModes = chars.get(CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES) ?: IntArray(0)
+        supportsNrMinimal = nrModes.contains(CameraCharacteristics.NOISE_REDUCTION_MODE_MINIMAL)
+        supportsNrHighQuality = nrModes.contains(CameraCharacteristics.NOISE_REDUCTION_MODE_HIGH_QUALITY)
+
+        val abandModes = chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_ANTIBANDING_MODES) ?: IntArray(0)
+        supportsAntibanding50Hz = abandModes.contains(CameraCharacteristics.CONTROL_AE_ANTIBANDING_MODE_50HZ)
+        supportsAntibandingAuto = abandModes.contains(CameraCharacteristics.CONTROL_AE_ANTIBANDING_MODE_AUTO)
+
+        lensAperture = chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_APERTURES)?.firstOrNull() ?: 1.8f
+        val physSz = chars.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)
+        sensorDiagMm = if (physSz != null && physSz.width > 0f && physSz.height > 0f) {
+            hypot(physSz.width.toDouble(), physSz.height.toDouble()).toFloat()
+        } else {
+            12.0f
+        }
 
         activeSensorProfile = SensorProfile.classify(
             eq35mm = module.eqFocalLength35mm,
@@ -963,7 +1002,10 @@ class Camera2BracketingManager(private val context: Context) {
         }
     }
 
-    private fun applySensorProfileToRequest(builder: CaptureRequest.Builder) {
+    private fun applySensorProfileToRequest(
+        builder: CaptureRequest.Builder,
+        isNoiseReductionMode: Boolean = false
+    ) {
         val profile = activeSensorProfile
         if (supportsOis && profile.enableOis) {
             builder.set(
@@ -980,6 +1022,35 @@ class Camera2BracketingManager(private val context: Context) {
             builder.set(
                 CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
                 CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF
+            )
+        }
+        // Disable artificial ISP oversharpening & temporal smudging for clean stacking
+        if (supportsEdgeOff) {
+            builder.set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_OFF)
+        } else if (supportsEdgeMinimal) {
+            builder.set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_FAST)
+        }
+        if (isNoiseReductionMode && supportsNrHighQuality) {
+            builder.set(
+                CaptureRequest.NOISE_REDUCTION_MODE,
+                CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY
+            )
+        } else if (supportsNrMinimal) {
+            builder.set(
+                CaptureRequest.NOISE_REDUCTION_MODE,
+                CaptureRequest.NOISE_REDUCTION_MODE_MINIMAL
+            )
+        }
+        // Eliminate 50Hz indoor LED / fluorescent brightness flicker across frames
+        if (supportsAntibanding50Hz) {
+            builder.set(
+                CaptureRequest.CONTROL_AE_ANTIBANDING_MODE,
+                CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_50HZ
+            )
+        } else if (supportsAntibandingAuto) {
+            builder.set(
+                CaptureRequest.CONTROL_AE_ANTIBANDING_MODE,
+                CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_AUTO
             )
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P &&
@@ -1306,6 +1377,9 @@ class Camera2BracketingManager(private val context: Context) {
         clearPendingRawBuffers()
         activeSessionRawDir = if (useRaw) sessionRawDir else null
         activeSavedRawFiles.clear()
+        activeYuvFrames.clear()
+        val useDirectYuv = deviceTier.isHighMemDevice && !isHiResEnabled
+        captureYuvDirect.set(useDirectYuv)
         activeImuSamples.clear()
         activeShakeScores.clear()
         imuTracker.start()
@@ -1440,6 +1514,8 @@ class Camera2BracketingManager(private val context: Context) {
             }
 
             // 2. Optional N + 2 hybrid frames: -evStep and +evStep at midDiopter in same session
+            // Hybrid extra EV frames are saved as JPEG temp files (never enter YUV focus stack).
+            captureYuvDirect.set(false)
             if (captureExtraHdr) {
                 val evOffsetAbs = hdrEvStep
                 val settledMid = CompletableDeferred<Boolean>()
@@ -1577,6 +1653,7 @@ class Camera2BracketingManager(private val context: Context) {
                 }
             }
             imuTracker.stop()
+            captureYuvDirect.set(false)
             lensSettledDeferred = null
             activeSingleFrameDeferred = null
             activeProgressCallback = null
@@ -1587,6 +1664,8 @@ class Camera2BracketingManager(private val context: Context) {
         }
 
         val savedRawList = synchronized(activeSavedRawFiles) { activeSavedRawFiles.toList() }
+        val yuvList = synchronized(activeYuvFrames) { activeYuvFrames.toList() }
+        activeYuvFrames.clear()
         val bundle = SensorFusionBundle(frameMetas, homographies, shakeArr)
         if (frameMetas.isNotEmpty()) {
             bundle.writeSensorMetaJson(cacheDir)
@@ -1601,7 +1680,8 @@ class Camera2BracketingManager(private val context: Context) {
             hybridImuHomographies = hybridHomographies,
             hybridShakeScores = hybridShakeArr,
             hybridSensorBundle = hybridBundle,
-            sessionRawFiles = savedRawList
+            sessionRawFiles = savedRawList,
+            yuvFrames = yuvList
         )
     }
 
@@ -1883,12 +1963,19 @@ class Camera2BracketingManager(private val context: Context) {
         }
 
         val index = activeFrameIndex.getAndIncrement()
+        val directYuv = captureYuvDirect.get()
         val outFile = File(dir, String.format(Locale.US, "frame_%02d.jpg", index))
         getIoExecutor().execute {
             var savedPath: String? = null
             try {
-                saveYuv420ToJpeg(image, outFile, JPEG_QUALITY)
-                savedPath = outFile.absolutePath
+                if (directYuv) {
+                    val yuvBuf = YuvFrameBuffer.fromImage(image)
+                    activeYuvFrames.add(yuvBuf)
+                    savedPath = "yuv://$index"
+                } else {
+                    saveYuv420ToJpeg(image, outFile, JPEG_QUALITY)
+                    savedPath = outFile.absolutePath
+                }
                 if (burstDeferred != null && paths != null) {
                     val countNow: Int
                     val snapshot: List<String>?

@@ -2,6 +2,7 @@ package com.arnab.stackcam
 
 import android.Manifest
 import android.content.Intent
+import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.SurfaceTexture
@@ -56,6 +57,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        window.colorMode = ActivityInfo.COLOR_MODE_WIDE_COLOR_GAMUT
 
         cameraManager = Camera2BracketingManager(this)
         cameraManager.setHorizonCallback { hs ->

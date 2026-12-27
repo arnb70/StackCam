@@ -3,6 +3,7 @@ package com.arnab.stackcam.camera
 import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.Bitmap
+import android.graphics.ColorSpace
 import android.graphics.ImageFormat
 import android.graphics.Rect
 import android.graphics.SurfaceTexture
@@ -1015,9 +1016,20 @@ class Camera2BracketingManager(private val context: Context) {
                 val executor = java.util.concurrent.Executor { cmd ->
                     if (handler != null) handler.post(cmd) else cmd.run()
                 }
-                camera.createCaptureSession(
+                val sessionConfig =
                     SessionConfiguration(SessionConfiguration.SESSION_REGULAR, configs, executor, stateCallback)
-                )
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                    val profiles = cameraCharacteristics?.get(CameraCharacteristics.REQUEST_AVAILABLE_COLOR_SPACE_PROFILES)
+                    val supportsP3 = profiles?.getSupportedColorSpaces(ImageFormat.YUV_420_888)
+                        ?.contains(ColorSpace.Named.DISPLAY_P3) == true
+                    if (supportsP3) {
+                        runCatching {
+                            sessionConfig.setColorSpace(ColorSpace.Named.DISPLAY_P3)
+                            Log.i(TAG, "Camera2 session configured for Display P3 wide color gamut")
+                        }
+                    }
+                }
+                camera.createCaptureSession(sessionConfig)
             } else {
                 @Suppress("DEPRECATION")
                 camera.createCaptureSession(outputSurfaces, stateCallback, backgroundHandler)

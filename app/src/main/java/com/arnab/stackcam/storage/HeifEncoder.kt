@@ -3,6 +3,9 @@ package com.arnab.stackcam.storage
 import android.content.ContentValues
 import android.content.Context
 import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.ColorSpace
+import android.graphics.Paint
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
@@ -33,8 +36,14 @@ object HeifEncoder {
         val evenW = (bitmap.width / 2) * 2
         val evenH = (bitmap.height / 2) * 2
         var toRecycle: Bitmap? = null
-        val safeBmp = if (evenW != bitmap.width || evenH != bitmap.height) {
-            Bitmap.createBitmap(bitmap, 0, 0, evenW, evenH).also { toRecycle = it }
+        val p3 = ColorSpace.get(ColorSpace.Named.DISPLAY_P3)
+        val safeBmp = if (evenW != bitmap.width || evenH != bitmap.height || bitmap.colorSpace != p3) {
+            // Properly color-convert into Display P3 via Canvas (never re-tag sRGB bytes as P3!)
+            val dst = Bitmap.createBitmap(evenW, evenH, Bitmap.Config.ARGB_8888, false, p3)
+            val canvas = Canvas(dst)
+            canvas.drawBitmap(bitmap, 0f, 0f, Paint(Paint.FILTER_BITMAP_FLAG))
+            toRecycle = dst
+            dst
         } else {
             bitmap
         }

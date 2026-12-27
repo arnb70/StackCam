@@ -98,15 +98,15 @@ static bool writeLinearDng16(
     uint32_t whiteLevel[3] = {65535, 65535, 65535};
     uint32_t wlOff = appendData(whiteLevel, sizeof(whiteLevel));
 
-    // ColorMatrix1: XYZ (D50) -> Linear sRGB (SRATIONAL type 10, signed int32_t pairs!)
-    //  3.1338561, -1.6168667, -0.4906146
-    // -0.9787684,  1.9161415,  0.0334540
-    //  0.0719453, -0.2289914,  1.4052427
+    // ColorMatrix1: Bradford-adapted XYZ (D50) -> Linear Display P3 (SRATIONAL type 10, signed int32_t)
+    //  2.4040433, -0.9898969, -0.3976319
+    // -0.8422268,  1.7988489,  0.0160481
+    //  0.0481869, -0.0973737,  1.2735073
     constexpr int32_t DENOM = 10000000;
     int32_t colorMatrix1[18] = {
-         31338561, DENOM, -16168667, DENOM,  -4906146, DENOM,
-         -9787684, DENOM,  19161415, DENOM,    334540, DENOM,
-           719453, DENOM,  -2289914, DENOM,  14052427, DENOM
+         24040433, DENOM,  -9898969, DENOM,  -3976319, DENOM,
+         -8422268, DENOM,  17988489, DENOM,    160481, DENOM,
+           481869, DENOM,   -973737, DENOM,  12735073, DENOM
     };
     uint32_t cmOff = appendData(colorMatrix1, sizeof(colorMatrix1));
 

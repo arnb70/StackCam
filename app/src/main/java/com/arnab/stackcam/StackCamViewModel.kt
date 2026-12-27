@@ -17,6 +17,7 @@ import com.arnab.stackcam.camera.FlashMode
 import com.arnab.stackcam.camera.SensorProfile
 import com.arnab.stackcam.storage.FocusRackVideoExporter
 import com.arnab.stackcam.storage.GallerySaver
+import com.arnab.stackcam.storage.HeifEncoder
 import com.arnab.stackcam.storage.RawStorageManager
 import com.arnab.stackcam.storage.SessionMetadata
 import com.arnab.stackcam.storage.SessionRecord
@@ -77,6 +78,9 @@ data class StackUiState(
     val availableModules: List<CameraModule> = emptyList(),
     val selectedModuleId: String? = null,
     val activeCameraLabel: String = "",
+    val totalZoom: Float = 1f,
+    val localZoom: Float = 1f,
+    val minTotalZoom: Float = 1f,
     val sensorProfileBadge: String = "",
     val selectedPalette: StackCamPalette = StackCamPalette.FOREST_LEAF,
     val liveShutterNs: Long = 10_000_000L,
@@ -421,6 +425,189 @@ class StackCamViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
+    fun setTotalZoom(
+        cameraManager: Camera2BracketingManager,
+        newTotalZoom: Float,
+        onLensSwapNeeded: (CameraModule) -> Unit
+    ) {
+        val state = _uiState.value
+        val minZ = state.minTotalZoom
+        val clamped = newTotalZoom.coerceIn(minZ, 10.0f)
+        val modules = state.availableModules
+        val ultra = modules.firstOrNull { it.eqFocalLength35mm in 1f..19f }
+        val main = modules.firstOrNull { it.eqFocalLength35mm in 19f..40f } ?: modules.firstOrNull()
+        val tele = modules.firstOrNull { it.eqFocalLength35mm > 40f }
+        val curId = state.selectedModuleId
+
+        // Anti-thrash 0.05x hysteresis before switching physical rear lenses
+        val targetMod = when {
+            ultra != null && clamped < (if (curId == ultra.selectionKey) 1.05f else 0.95f) -> ultra
+            tele != null && clamped >= (if (curId == tele.selectionKey) 2.95f else 3.05f) -> tele
+            main != null -> main
+            else -> null
+        }
+
+        val baseFactor = when {
+            targetMod == ultra && ultra != null -> 0.6f
+            targetMod == tele && tele != null -> 3.0f
+            else -> 1.0f
+        }
+        val localZ = (clamped / baseFactor).coerceIn(1f, 3.34f)
+        _uiState.update { it.copy(totalZoom = clamped, localZoom = localZ) }
+        cameraManager.updateZoomState(clamped, localZ, refreshPreview = targetMod?.selectionKey == curId)
+
+        if (targetMod != null && targetMod.selectionKey != curId) {
+            onLensSwapNeeded(targetMod)
+        }
+    }
+
+    fun exportMergedHeic(record: SessionRecord) {
+        viewModelScope.launch {
+            _uiState.update { it.copy(processingState = ProcessingState.Merging("Encoding HEIF...")) }
+            val uri = withContext(Dispatchers.IO) {
+                val bmp = SessionStore.decodeMergedBitmap(record.mergedFile, record.metadata.rotationDegrees, 4096)
+                    ?: return@withContext null
+                val tmp = File(getApplication<Application>().cacheDir, "export_merged_${System.currentTimeMillis()}.heic")
+                val ok = HeifEncoder.encodeBitmapToHeic(bmp, tmp, quality = 92, rotationDegrees = 0)
+                bmp.recycle()
+                val res = if (ok) HeifEncoder.publishHeicToDcim(getApplication(), tmp, "AllFocus") else null
+                runCatching { tmp.delete() }
+                res
+            }
+            _uiState.update {
+                it.copy(
+                    processingState = if (uri != null) {
+                        ProcessingState.Info("Saved HEIF to DCIM/StackCam")
+                    } else {
+                        ProcessingState.Error("Failed exporting HEIF")
+                    }
+                )
+            }
+        }
+    }
+
+    fun exportSelectedRangeHeic(record: SessionRecord, startIdx: Int, endIdx: Int) {
+        viewModelScope.launch {
+            val lo = startIdx.coerceIn(0, (record.metadata.frameCount - 1).coerceAtLeast(0))
+            val hi = endIdx.coerceIn(lo, (record.metadata.frameCount - 1).coerceAtLeast(0))
+            _uiState.update { it.copy(processingState = ProcessingState.Merging("Encoding HEIF...")) }
+            val uri = withContext(Dispatchers.Default) {
+                val tmp = File(getApplication<Application>().cacheDir, "export_focus_${System.currentTimeMillis()}.heic")
+                val bmp: Bitmap? = if (lo == hi) {
+                    SessionStore.decodeOrientedBitmap(record.planeFile(lo), record.metadata.rotationDegrees, 4096)
+                } else {
+                    val paths = (lo..hi).map { record.planeFile(it) }.filter { it.exists() }.map { it.absolutePath }.toTypedArray()
+                    if (paths.isEmpty()) null else {
+                        val stackTmp = File(getApplication<Application>().cacheDir, "selective_heic_tmp.jpg")
+                        val ok = NativeStacker.alignAndFocusStack(
+                            imagePaths = paths,
+                            outputPath = stackTmp.absolutePath,
+                            workerThreads = deviceTier.workerThreads
+                        )
+                        val decoded = if (ok && stackTmp.exists()) {
+                            SessionStore.decodeOrientedBitmap(stackTmp, record.metadata.rotationDegrees, 4096)
+                        } else null
+                        runCatching { stackTmp.delete() }
+                        decoded
+                    }
+                }
+                if (bmp == null) return@withContext null
+                val ok = HeifEncoder.encodeBitmapToHeic(bmp, tmp, quality = 92, rotationDegrees = 0)
+                bmp.recycle()
+                val tag = if (lo == hi) "Refocus_F${lo + 1}" else "Bracket_F${lo + 1}-F${hi + 1}"
+                val res = if (ok) HeifEncoder.publishHeicToDcim(getApplication(), tmp, tag) else null
+                runCatching { tmp.delete() }
+                res
+            }
+            _uiState.update {
+                it.copy(
+                    processingState = if (uri != null) {
+                        ProcessingState.Info("Saved HEIF to DCIM/StackCam")
+                    } else {
+                        ProcessingState.Error("Failed exporting HEIF")
+                    }
+                )
+            }
+        }
+    }
+
+    fun exportSelectedRangeDng(record: SessionRecord, startIdx: Int, endIdx: Int, allInFocus: Boolean = false) {
+        viewModelScope.launch {
+            _uiState.update { it.copy(processingState = ProcessingState.Merging("Preparing DNG export...")) }
+            val resultMsg = withContext(Dispatchers.IO) {
+                val ts = GallerySaver.createSessionTimestamp()
+                val lo = startIdx.coerceIn(0, (record.metadata.frameCount - 1).coerceAtLeast(0))
+                val hi = endIdx.coerceIn(lo, (record.metadata.frameCount - 1).coerceAtLeast(0))
+
+                // Case 1: Single-frame untouched source RAW copy
+                if (!allInFocus && lo == hi) {
+                    val srcRaw = File(record.rawDir, String.format(Locale.US, "raw_%02d.dng", lo))
+                    if (srcRaw.exists() && srcRaw.length() > 0L) {
+                        val uri = HeifEncoder.publishDngToDcim(
+                            getApplication(),
+                            srcRaw,
+                            "StackCam_Refocus_F${lo + 1}_$ts.dng"
+                        )
+                        return@withContext if (uri != null) "Saved single-frame DNG to DCIM/StackCam" else null
+                    }
+                }
+
+                // Case 2: All-in-Focus or compacted session -> merged_stack.dng
+                if (allInFocus || !File(record.rawDir, String.format(Locale.US, "raw_%02d.dng", lo)).exists()) {
+                    RawStorageManager.ensureMergedLinearDng(record)
+                    val mergedDng = RawStorageManager.mergedDngFile(record)
+                    if (mergedDng.exists() && mergedDng.length() > 0L) {
+                        val uri = HeifEncoder.publishDngToDcim(
+                            getApplication(),
+                            mergedDng,
+                            "StackCam_Merged_$ts.dng"
+                        )
+                        return@withContext if (uri != null) {
+                            if (allInFocus) "Saved 16-bit Merged DNG to DCIM/StackCam"
+                            else "Source RAWs compacted — exported All-in-Focus DNG"
+                        } else null
+                    }
+                }
+
+                // Case 3: Dual-thumb bracketed 16-bit Linear DNG
+                val paths = (lo..hi).map { record.planeFile(it) }.filter { it.exists() }.map { it.absolutePath }.toTypedArray()
+                if (paths.isEmpty()) return@withContext null
+                val stackTmp = File(getApplication<Application>().cacheDir, "bracket_dng_src.jpg")
+                val dngTmp = File(getApplication<Application>().cacheDir, "bracket_out.dng")
+                val okStack = NativeStacker.alignAndFocusStack(
+                    imagePaths = paths,
+                    outputPath = stackTmp.absolutePath,
+                    workerThreads = deviceTier.workerThreads
+                )
+                val okDng = okStack && NativeStacker.writeLinearDngFromJpeg(
+                    stackTmp.absolutePath,
+                    dngTmp.absolutePath,
+                    "${android.os.Build.MANUFACTURER} ${android.os.Build.MODEL}".trim(),
+                    record.metadata.rotationDegrees
+                )
+                val uri = if (okDng && dngTmp.exists()) {
+                    HeifEncoder.publishDngToDcim(
+                        getApplication(),
+                        dngTmp,
+                        "StackCam_Bracket_F${lo + 1}-F${hi + 1}_$ts.dng"
+                    )
+                } else null
+                runCatching { stackTmp.delete() }
+                runCatching { dngTmp.delete() }
+                if (uri != null) "Saved 16-bit Bracket DNG to DCIM/StackCam" else null
+            }
+            _uiState.update {
+                it.copy(
+                    processingState = if (resultMsg != null) {
+                        ProcessingState.Info(resultMsg)
+                    } else {
+                        ProcessingState.Error("Failed exporting DNG")
+                    }
+                )
+            }
+        }
+    }
+
     fun exportSelectedRangeJpg(record: SessionRecord, startIdx: Int, endIdx: Int) {
         viewModelScope.launch {
             val lo = startIdx.coerceIn(0, (record.metadata.frameCount - 1).coerceAtLeast(0))
@@ -534,6 +721,7 @@ class StackCamViewModel(application: Application) : AndroidViewModel(application
                 isHdrEnabled = if (isFixedFocusLens) true else state.isHdrEnabled,
                 rangePickerStep = if (isFixedFocusLens) RangePickerStep.OFF else state.rangePickerStep,
                 availableModules = if (availableModules.isNotEmpty()) availableModules else state.availableModules,
+                minTotalZoom = if (availableModules.any { it.eqFocalLength35mm in 1f..19f }) 0.6f else 1.0f,
                 selectedModuleId = selectedModuleId ?: state.selectedModuleId,
                 activeCameraLabel = activeCameraLabel.ifBlank { state.activeCameraLabel },
                 sensorProfileBadge = sensorProfile.badgeText,
@@ -1211,7 +1399,9 @@ class StackCamViewModel(application: Application) : AndroidViewModel(application
                         resolutionMegapixels = kotlin.math.round(
                             (cameraManager.captureSize.width.toLong() * cameraManager.captureSize.height.toLong()) / 1_000_000.0
                         ).toInt(),
-                        isMaxResPixelMode = false
+                        isMaxResPixelMode = false,
+                        totalZoom = snapshot.totalZoom,
+                        localZoom = snapshot.localZoom
                     )
                     SessionStore.saveMetadata(sessionDir, meta)
                     if (snapshot.isRawEnabled && snapshot.supportsRaw) {

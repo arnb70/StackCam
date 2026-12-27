@@ -140,6 +140,9 @@ class MainActivity : ComponentActivity() {
                         onExportMergedCopy = viewModel::exportMergedCopy,
                         onExportRefocusedCopy = viewModel::exportRefocusedCopy,
                         onExportSelectedRangeJpg = viewModel::exportSelectedRangeJpg,
+                        onExportMergedHeic = viewModel::exportMergedHeic,
+                        onExportSelectedRangeHeic = viewModel::exportSelectedRangeHeic,
+                        onExportSelectedRangeDng = viewModel::exportSelectedRangeDng,
                         onExportFocusRackMp4 = { rec, s, e -> viewModel.exportFocusRackMp4(rec, s, e) },
                         onOpenSystemGallery = ::openImageInGallery,
                         onTransientConsumed = viewModel::clearTransientState
@@ -181,6 +184,19 @@ class MainActivity : ComponentActivity() {
                                     runOnUiThread { syncCapabilities(resetRange = true) }
                                 }
                             )
+                        },
+                        onZoomChange = { nextZoom ->
+                            viewModel.setTotalZoom(cameraManager, nextZoom) { targetModule ->
+                                cameraManager.switchCamera(
+                                    module = targetModule,
+                                    enableRawOutput = viewModel.uiState.value.isRawEnabled,
+                                    enablePeakingOutput = viewModel.uiState.value.isFocusPeakingEnabled,
+                                    onNotice = { msg -> runOnUiThread { viewModel.showTransientInfo(msg) } },
+                                    onSwitched = {
+                                        runOnUiThread { syncCapabilities(resetRange = false) }
+                                    }
+                                )
+                            }
                         },
                         onSelectPalette = viewModel::selectPalette,
                         onToggleExposureControl = viewModel::toggleExposureControl,

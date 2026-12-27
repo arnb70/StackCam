@@ -175,7 +175,7 @@ fun SettingsScreen(
                 Text(
                     text = String.format(
                         Locale.US,
-                        "Total: %s • RAW: %s • Refocus/JPG: %s",
+                        "Total: %s • RAW: %s • Refocus/HEIF: %s",
                         SessionStore.formatSizeMb(storageBreakdown.totalBytes),
                         SessionStore.formatSizeMb(storageBreakdown.rawBytes),
                         SessionStore.formatSizeMb(storageBreakdown.jpgRefocusBytes)

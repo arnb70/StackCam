@@ -27,10 +27,10 @@ android {
 
     defaultConfig {
         applicationId = "com.arnab.stackcam"
-        minSdk = 26
+        minSdk = 29
         targetSdk = 35
-        versionCode = 20
-        versionName = "01.00.13"
+        versionCode = 21
+        versionName = "01.00.14"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
@@ -200,6 +200,9 @@ dependencies {
 
     // LiteRT in Google Play services (CompiledModel API, GPU + CPU fallback; no legacy GPU delegate / NNAPI)
     implementation("com.google.android.gms:play-services-litert:17.0.0")
+
+    // Hardware HEIF (.heic) encoding
+    implementation("androidx.heifwriter:heifwriter:1.2.0-alpha01")
 
     // 100% bundled offline ML Kit models for Refocus Editor "Auto" subject depth-bracket ONLY
     implementation("com.google.mlkit:segmentation-selfie:16.0.0-beta6")

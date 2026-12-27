@@ -45,7 +45,9 @@ data class SessionMetadata(
     val resolutionHeight: Int = 0,
     val resolutionMegapixels: Int = 0,
     val isMaxResPixelMode: Boolean = false,
-    val isStarred: Boolean = false
+    val isStarred: Boolean = false,
+    val totalZoom: Float = 1f,
+    val localZoom: Float = 1f
 ) {
     val resolutionSummary: String?
         get() = when {
@@ -106,6 +108,8 @@ data class SessionMetadata(
         if (resolutionMegapixels > 0) put("resolution_megapixels", resolutionMegapixels)
         put("is_max_res_pixel_mode", isMaxResPixelMode)
         put("is_starred", isStarred)
+        put("total_zoom", totalZoom.toDouble())
+        put("local_zoom", localZoom.toDouble())
         if (rawFileNames.isNotEmpty()) {
             put("raw_files", JSONArray().apply { rawFileNames.forEach(::put) })
         }
@@ -183,7 +187,9 @@ data class SessionMetadata(
                 resolutionHeight = json.optInt("resolution_height", 0),
                 resolutionMegapixels = json.optInt("resolution_megapixels", 0),
                 isMaxResPixelMode = json.optBoolean("is_max_res_pixel_mode", false),
-                isStarred = json.optBoolean("is_starred", false)
+                isStarred = json.optBoolean("is_starred", false),
+                totalZoom = json.optDouble("total_zoom", 1.0).toFloat(),
+                localZoom = json.optDouble("local_zoom", 1.0).toFloat()
             )
         }
     }
@@ -227,8 +233,13 @@ data class SessionRecord(
             }
         }
 
-    fun planeFile(index: Int): File =
-        File(planesDir, String.format(Locale.US, "plane_%02d.jpg", index))
+    fun planeFile(index: Int): File {
+        val heic = File(planesDir, String.format(Locale.US, "plane_%02d.heic", index))
+        if (heic.exists()) return heic
+        val altHeic = File(planesDir, String.format(Locale.US, "frame_%02d.heic", index))
+        if (altHeic.exists()) return altHeic
+        return File(planesDir, String.format(Locale.US, "plane_%02d.jpg", index))
+    }
 }
 
 /**

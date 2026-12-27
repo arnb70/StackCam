@@ -4,7 +4,7 @@ import android.content.Context
 
 data class StackSettings(
     val hapticsEnabled: Boolean = true,
-    val autoDropSourceRaws: Boolean = true,
+    val autoDropSourceRaws: Boolean = false,
     val maxRawCacheGb: Int = 5,          // 2, 5, 10, or 0 = Off
     val autoCompactDays: Int = 14,       // 0 = Off, 7, 14, 30
     val peakingSensitivity: Int = 1,     // 0 = Low, 1 = Med, 2 = High
@@ -30,7 +30,7 @@ object StackPrefs {
         val p = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         return StackSettings(
             hapticsEnabled = p.getBoolean(KEY_HAPTICS, true),
-            autoDropSourceRaws = p.getBoolean(KEY_AUTO_DROP_RAWS, true),
+            autoDropSourceRaws = p.getBoolean(KEY_AUTO_DROP_RAWS, false),
             maxRawCacheGb = p.getInt(KEY_MAX_RAW_GB, 5),
             autoCompactDays = p.getInt(KEY_AUTO_COMPACT_DAYS, 14),
             peakingSensitivity = p.getInt(KEY_PEAKING_SENS, 1).coerceIn(0, 2),

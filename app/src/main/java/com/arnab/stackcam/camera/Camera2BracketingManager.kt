@@ -301,6 +301,13 @@ class Camera2BracketingManager(private val context: Context) {
     @Volatile
     var flashMode: FlashMode = FlashMode.OFF
         private set
+    @Volatile
+    var totalZoom: Float = 1f
+        private set
+    @Volatile
+    var localZoom: Float = 1f
+        private set
+    private var zoomRatioRange: Range<Float>? = null
     var supportsLensShadingMap: Boolean = false
         private set
     var hardwareLevel: Int = CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_LEGACY
@@ -615,6 +622,11 @@ class Camera2BracketingManager(private val context: Context) {
         supportsRaw = module.supportsRaw
         supportsFlash = chars.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
         if (!supportsFlash) flashMode = FlashMode.OFF
+        zoomRatioRange = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            chars.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)
+        } else {
+            null
+        }
         minFocusDistance = module.minFocusDistance
         rawSize = null
 
@@ -1125,6 +1137,47 @@ class Camera2BracketingManager(private val context: Context) {
     private fun isManualExposureActive(): Boolean =
         manualIsoOverride != null || manualShutterOverrideNs != null
 
+    fun setLocalZoom(zoom: Float, refreshPreview: Boolean = true) {
+        val range = zoomRatioRange
+        localZoom = if (range != null) {
+            zoom.coerceIn(range.lower, range.upper)
+        } else {
+            zoom.coerceIn(1f, 10f)
+        }
+        if (refreshPreview && !isCapturing.get()) {
+            submitAutoPreviewRequest()
+        }
+    }
+
+    fun updateZoomState(total: Float, local: Float, refreshPreview: Boolean = true) {
+        totalZoom = total.coerceIn(0.5f, 10f)
+        setLocalZoom(local, refreshPreview)
+    }
+
+    private fun applyZoomState(builder: CaptureRequest.Builder) {
+        val z = localZoom.coerceAtLeast(1f)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && zoomRatioRange != null) {
+            val range = zoomRatioRange!!
+            builder.set(CaptureRequest.CONTROL_ZOOM_RATIO, z.coerceIn(range.lower, range.upper))
+        } else if (z > 1.01f) {
+            val activeArray = cameraCharacteristics?.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
+            if (activeArray != null && activeArray.width() > 0 && activeArray.height() > 0) {
+                val cropW = (activeArray.width() / z).roundToInt().coerceAtLeast(1)
+                val cropH = (activeArray.height() / z).roundToInt().coerceAtLeast(1)
+                val left = activeArray.left + (activeArray.width() - cropW) / 2
+                val top = activeArray.top + (activeArray.height() - cropH) / 2
+                builder.set(CaptureRequest.SCALER_CROP_REGION, Rect(left, top, left + cropW, top + cropH))
+            }
+        }
+    }
+
+    private fun isLowLightScene(): Boolean {
+        val res = latestPreviewResult ?: return false
+        val iso = res.get(CaptureResult.SENSOR_SENSITIVITY) ?: 100
+        val expNs = res.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: 10_000_000L
+        return iso >= 640 || expNs >= 33_000_000L
+    }
+
     private fun applyFlashState(
         builder: CaptureRequest.Builder,
         isStillCapture: Boolean = false
@@ -1272,6 +1325,7 @@ class Camera2BracketingManager(private val context: Context) {
                 set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF)
                 set(CaptureRequest.LENS_FOCUS_DISTANCE, clamped)
                 applyPreviewExposureMode(this)
+                applyZoomState(this)
                 applyFlashState(this, isStillCapture = false)
                 set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO)
             }.build()
@@ -1319,13 +1373,20 @@ class Camera2BracketingManager(private val context: Context) {
             else -> Pair(nx, ny)
         }
 
-        val halfSize = (min(activeArray.width(), activeArray.height()) / 8).coerceAtLeast(50)
-        val centerX = (activeArray.left + sensorNormX * activeArray.width()).roundToInt()
-        val centerY = (activeArray.top + sensorNormY * activeArray.height()).roundToInt()
-        val left = (centerX - halfSize).coerceIn(activeArray.left, activeArray.right - 1)
-        val top = (centerY - halfSize).coerceIn(activeArray.top, activeArray.bottom - 1)
-        val right = (centerX + halfSize).coerceIn(left + 1, activeArray.right)
-        val bottom = (centerY + halfSize).coerceIn(top + 1, activeArray.bottom)
+        // Zoom-aware metering rect inside SENSOR_INFO_ACTIVE_ARRAY_SIZE
+        val z = localZoom.coerceAtLeast(1f)
+        val effW = (activeArray.width() / z).roundToInt().coerceAtLeast(100)
+        val effH = (activeArray.height() / z).roundToInt().coerceAtLeast(100)
+        val effLeft = activeArray.left + (activeArray.width() - effW) / 2
+        val effTop = activeArray.top + (activeArray.height() - effH) / 2
+
+        val halfSize = (min(effW, effH) / 8).coerceAtLeast(50)
+        val centerX = (effLeft + sensorNormX * effW).roundToInt()
+        val centerY = (effTop + sensorNormY * effH).roundToInt()
+        val left = (centerX - halfSize).coerceIn(effLeft, effLeft + effW - 1)
+        val top = (centerY - halfSize).coerceIn(effTop, effTop + effH - 1)
+        val right = (centerX + halfSize).coerceIn(left + 1, effLeft + effW)
+        val bottom = (centerY + halfSize).coerceIn(top + 1, effTop + effH)
 
         val region = MeteringRectangle(
             Rect(left, top, right, bottom),
@@ -1353,6 +1414,7 @@ class Camera2BracketingManager(private val context: Context) {
                 }
                 set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_START)
                 applyPreviewExposureMode(this)
+                applyZoomState(this)
                 applyFlashState(this, isStillCapture = false)
             }
             session.capture(triggerBuilder.build(), previewCaptureCallback, backgroundHandler)
@@ -1370,6 +1432,7 @@ class Camera2BracketingManager(private val context: Context) {
                 }
                 set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_IDLE)
                 applyPreviewExposureMode(this)
+                applyZoomState(this)
                 applyFlashState(this, isStillCapture = false)
             }
             session.setRepeatingRequest(repeatBuilder.build(), previewCaptureCallback, backgroundHandler)
@@ -1421,6 +1484,7 @@ class Camera2BracketingManager(private val context: Context) {
                 set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
                 set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
                 applyPreviewExposureMode(this)
+                applyZoomState(this)
                 applyFlashState(this, isStillCapture = false)
                 set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO)
             }.build()
@@ -1630,6 +1694,22 @@ class Camera2BracketingManager(private val context: Context) {
         val clampedNear = nearDiopter.coerceIn(0f, minFocusDistance)
         val clampedFar = farDiopter.coerceIn(0f, minFocusDistance)
         val midDiopter = (clampedNear + clampedFar) / 2f
+
+        // Zero-blink continuous LED flash for focus-stack bursts
+        val useContinuousLed = supportsFlash && (flashMode == FlashMode.TORCH || (flashMode == FlashMode.AUTO && isLowLightScene()))
+        if (useContinuousLed && flashMode != FlashMode.TORCH) {
+            runCatching {
+                val warmReq = camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
+                    addTarget(previewSurf)
+                    applyPreviewExposureMode(this)
+                    applyZoomState(this)
+                    set(CaptureRequest.FLASH_MODE, CaptureRequest.FLASH_MODE_TORCH)
+                }.build()
+                session.setRepeatingRequest(warmReq, previewCaptureCallback, backgroundHandler)
+            }
+            delay(120L)
+        }
+
         val locked = readLockedParams()
         val cacheDir = prepareStackCacheDir()
         val savedPaths = mutableListOf<String>()
@@ -1693,7 +1773,8 @@ class Camera2BracketingManager(private val context: Context) {
                     addTarget(previewSurf)
                     applyLockedExposureAndWb(this, locked)
                     applySensorProfileToRequest(this)
-                    applyFlashState(this, isStillCapture = false)
+                    applyZoomState(this)
+                    set(CaptureRequest.FLASH_MODE, if (useContinuousLed) CaptureRequest.FLASH_MODE_TORCH else CaptureRequest.FLASH_MODE_OFF)
                     set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF)
                     set(CaptureRequest.LENS_FOCUS_DISTANCE, focusDistance)
                 }.build()
@@ -1744,7 +1825,8 @@ class Camera2BracketingManager(private val context: Context) {
                     set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_FAST)
                     applyLockedExposureAndWb(this, locked)
                     applySensorProfileToRequest(this)
-                    applyFlashState(this, isStillCapture = true)
+                    applyZoomState(this)
+                    set(CaptureRequest.FLASH_MODE, if (useContinuousLed) CaptureRequest.FLASH_MODE_TORCH else CaptureRequest.FLASH_MODE_OFF)
                     set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF)
                     set(CaptureRequest.LENS_FOCUS_DISTANCE, focusDistance)
                 }.build()
@@ -1804,7 +1886,8 @@ class Camera2BracketingManager(private val context: Context) {
                 val midFocusRequest = camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
                     addTarget(previewSurf)
                     applyLockedExposureAndWb(this, locked)
-                    applyFlashState(this, isStillCapture = false)
+                    applyZoomState(this)
+                    set(CaptureRequest.FLASH_MODE, if (useContinuousLed) CaptureRequest.FLASH_MODE_TORCH else CaptureRequest.FLASH_MODE_OFF)
                     set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF)
                     set(CaptureRequest.LENS_FOCUS_DISTANCE, midDiopter)
                 }.build()
@@ -1867,7 +1950,8 @@ class Camera2BracketingManager(private val context: Context) {
                             set(CaptureRequest.CONTROL_POST_RAW_SENSITIVITY_BOOST, locked.postRawSensitivityBoost)
                         }
                         applyLockedWhiteBalance(this, locked)
-                        applyFlashState(this, isStillCapture = true)
+                        applyZoomState(this)
+                        set(CaptureRequest.FLASH_MODE, if (useContinuousLed) CaptureRequest.FLASH_MODE_TORCH else CaptureRequest.FLASH_MODE_OFF)
                     }.build()
 
                     session.capture(
@@ -2086,6 +2170,7 @@ class Camera2BracketingManager(private val context: Context) {
                 set(CaptureRequest.SENSOR_EXPOSURE_TIME, expNs)
                 set(CaptureRequest.SENSOR_SENSITIVITY, isoVal)
                 applyLockedWhiteBalance(this, locked)
+                applyZoomState(this)
                 applyFlashState(this, isStillCapture = true)
             }.build()
             requests.add(request)

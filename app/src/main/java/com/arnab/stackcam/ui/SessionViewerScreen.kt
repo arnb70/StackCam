@@ -158,6 +158,9 @@ fun SessionViewerScreen(
     onExportMergedCopy: (SessionRecord) -> Unit,
     onExportRefocusedCopy: (SessionRecord, Float) -> Unit,
     onExportSelectedRangeJpg: (SessionRecord, Int, Int) -> Unit = { r, s, _ -> onExportRefocusedCopy(r, s.toFloat()) },
+    onExportMergedHeic: (SessionRecord) -> Unit = onExportMergedCopy,
+    onExportSelectedRangeHeic: (SessionRecord, Int, Int) -> Unit = onExportSelectedRangeJpg,
+    onExportSelectedRangeDng: (SessionRecord, Int, Int, Boolean) -> Unit = { _, _, _, _ -> },
     onExportFocusRackMp4: (SessionRecord, Int, Int) -> Unit = { _, _, _ -> },
     onOpenSystemGallery: (Uri?) -> Unit,
     onTransientConsumed: () -> Unit
@@ -178,6 +181,7 @@ fun SessionViewerScreen(
     var showDeleteConfirm by remember { mutableStateOf(false) }
     var showInfoSheet by remember { mutableStateOf(false) }
     var showStorageSheet by remember { mutableStateOf(false) }
+    var showExportSheet by remember { mutableStateOf(false) }
     var isPeakingEnabled by remember { mutableStateOf(false) }
     var peakingOverlay by remember { mutableStateOf<ImageBitmap?>(null) }
     var selectiveStackBitmap by remember(activeRecord?.sessionDir?.name) { mutableStateOf<ImageBitmap?>(null) }
@@ -461,7 +465,7 @@ fun SessionViewerScreen(
                 if (detail.sourceRawBytes + detail.mergedRawBytes > 0L) {
                     val freeAll = detail.sourceRawBytes + detail.mergedRawBytes
                     TactilePillButton(
-                        text = "Compact to JPG/Refocus Only (Free ${SessionStore.formatSizeMb(freeAll)})",
+                        text = "Compact to HEIF/Refocus Only (Free ${SessionStore.formatSizeMb(freeAll)})",
                         isActive = false,
                         height = 36.dp,
                         fontSize = 11.sp,
@@ -475,6 +479,62 @@ fun SessionViewerScreen(
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
                     TactilePillButton("Close", false, { showStorageSheet = false }, height = 32.dp)
                 }
+            }
+        }
+    }
+
+    // Clean 2-Option HEIF / DNG Export Sheet (shown only when session has RAW data)
+    if (showExportSheet && activeRecord != null) {
+        val isAllFocus = viewerMode == ViewerMode.ALL_IN_FOCUS
+        val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        ModalBottomSheet(
+            onDismissRequest = { showExportSheet = false },
+            sheetState = sheetState,
+            containerColor = c.surfaceCard,
+            contentColor = c.textPrimary
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .navigationBarsPadding()
+                    .padding(horizontal = 18.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Text(
+                    text = if (isAllFocus) "Export Image" else "Export Focus",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold,
+                    color = c.textPrimary
+                )
+                TactilePillButton(
+                    text = "Export as HEIF (Ready to share)",
+                    isActive = true,
+                    height = 42.dp,
+                    fontSize = 12.sp,
+                    modifier = Modifier.fillMaxWidth(),
+                    onClick = {
+                        showExportSheet = false
+                        if (isAllFocus) onExportMergedHeic(activeRecord)
+                        else onExportSelectedRangeHeic(activeRecord, startIdx, endIdx)
+                    }
+                )
+                val dngDesc = when {
+                    isAllFocus -> "Export as DNG (16-bit Merged Linear RAW)"
+                    startIdx == endIdx -> "Export as DNG (Single-frame Bayer RAW)"
+                    else -> "Export as DNG (16-bit Bracketed Linear RAW)"
+                }
+                TactilePillButton(
+                    text = dngDesc,
+                    isActive = false,
+                    height = 42.dp,
+                    fontSize = 12.sp,
+                    modifier = Modifier.fillMaxWidth(),
+                    onClick = {
+                        showExportSheet = false
+                        onExportSelectedRangeDng(activeRecord, startIdx, endIdx, isAllFocus)
+                    }
+                )
+                Spacer(modifier = Modifier.height(2.dp))
             }
         }
     }
@@ -961,12 +1021,19 @@ fun SessionViewerScreen(
                                     onClick = { onExportFocusRackMp4(activeRecord, startIdx, endIdx) }
                                 )
                                 TactilePillButton(
-                                    text = "Export Focus JPG",
+                                    text = "Export Focus",
                                     isActive = true,
                                     height = 34.dp,
                                     fontSize = 11.sp,
                                     modifier = Modifier.weight(1f),
-                                    onClick = { onExportSelectedRangeJpg(activeRecord, startIdx, endIdx) }
+                                    onClick = {
+                                        val detail = RawStorageManager.sessionDetail(activeRecord)
+                                        if (detail.sourceRawBytes + detail.mergedRawBytes > 0L) {
+                                            showExportSheet = true
+                                        } else {
+                                            onExportSelectedRangeHeic(activeRecord, startIdx, endIdx)
+                                        }
+                                    }
                                 )
                             }
                         }

@@ -170,6 +170,7 @@ fun StackCamScreen(
     onToggleRangePicker: () -> Unit,
     onCancelRangePicker: () -> Unit,
     onSelectCameraModule: (CameraModule) -> Unit,
+    onZoomChange: (Float) -> Unit = {},
     onSelectPalette: (StackCamPalette) -> Unit,
     onToggleExposureControl: (ExposureControl) -> Unit,
     onManualIsoChange: (Int?) -> Unit,
@@ -205,7 +206,8 @@ fun StackCamScreen(
     var focusTapOffset by remember { mutableStateOf<Offset?>(null) }
     var shutterBlink by remember { mutableStateOf(false) }
     var textureViewRef by remember { mutableStateOf<TextureView?>(null) }
-    var pinchAccum by remember { mutableFloatStateOf(1f) }
+    var showZoomHud by remember { mutableStateOf(false) }
+    var lastZoomDetent by remember { mutableFloatStateOf(1f) }
     var loupeBitmap by remember { mutableStateOf<Bitmap?>(null) }
 
     LaunchedEffect(uiState.processingState) {
@@ -237,6 +239,13 @@ fun StackCamScreen(
         if (shutterBlink) {
             delay(80)
             shutterBlink = false
+        }
+    }
+
+    LaunchedEffect(showZoomHud, uiState.totalZoom) {
+        if (showZoomHud) {
+            delay(1_200)
+            showZoomHud = false
         }
     }
 
@@ -433,18 +442,23 @@ fun StackCamScreen(
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
-                            .pointerInput(uiState.availableModules, uiState.selectedModuleId, uiState.isBusy) {
+                            .pointerInput(uiState.isBusy, uiState.minTotalZoom) {
                                 detectTransformGestures { _, _, zoom, _ ->
-                                    if (uiState.isBusy || uiState.availableModules.size <= 1) return@detectTransformGestures
-                                    pinchAccum *= zoom
-                                    val curIdx = uiState.availableModules.indexOfFirst { it.selectionKey == uiState.selectedModuleId }
-                                    if (curIdx >= 0 && pinchAccum > 1.28f && curIdx < uiState.availableModules.lastIndex) {
-                                        pinchAccum = 1f
-                                        onSelectCameraModule(uiState.availableModules[curIdx + 1])
-                                    } else if (curIdx > 0 && pinchAccum < 0.78f) {
-                                        pinchAccum = 1f
-                                        onSelectCameraModule(uiState.availableModules[curIdx - 1])
+                                    if (uiState.isBusy || abs(zoom - 1f) < 0.005f) return@detectTransformGestures
+                                    val cur = uiState.totalZoom
+                                    val next = (cur * zoom).coerceIn(uiState.minTotalZoom, 10.0f)
+                                    val stops = listOf(0.6f, 1.0f, 2.0f, 3.0f, 5.0f, 10.0f)
+                                    val hitStop = stops.firstOrNull { abs(next - it) < 0.08f && abs(lastZoomDetent - it) >= 0.08f }
+                                    if (hitStop != null) {
+                                        lastZoomDetent = hitStop
+                                        haptics.detentTick()
+                                    } else if ((next <= uiState.minTotalZoom + 0.01f && cur > uiState.minTotalZoom + 0.01f) ||
+                                        (next >= 9.99f && cur < 9.99f)
+                                    ) {
+                                        haptics.endStopThud()
                                     }
+                                    showZoomHud = true
+                                    onZoomChange(next)
                                 }
                             }
                     ) {
@@ -644,6 +658,36 @@ fun StackCamScreen(
                         }
                     }
 
+                    // Floating Zoom HUD pill while pinching/scrubbing (fades after 1.2s)
+                    androidx.compose.animation.AnimatedVisibility(
+                        visible = showZoomHud,
+                        enter = fadeIn(tween(100)),
+                        exit = fadeOut(tween(300)),
+                        modifier = Modifier
+                            .align(Alignment.TopCenter)
+                            .padding(top = 40.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(50))
+                                .background(c.hudBackdrop)
+                                .border(1.dp, c.accent.copy(alpha = 0.55f), RoundedCornerShape(50))
+                                .padding(horizontal = 12.dp, vertical = 4.dp)
+                        ) {
+                            Text(
+                                text = String.format(
+                                    Locale.US,
+                                    "%.1fx • %s Optical",
+                                    uiState.totalZoom,
+                                    uiState.activeCameraLabel.ifBlank { "1x" }
+                                ),
+                                style = tabular(MaterialTheme.typography.labelSmall),
+                                fontWeight = FontWeight.Bold,
+                                color = c.hudText
+                            )
+                        }
+                    }
+
                     // 2.5x Focus-Check Magnifier Loupe in top-right while dragging Near/Far sliders
                     androidx.compose.animation.AnimatedVisibility(
                         visible = isDraggingFocusSlider && !uiState.isBusy && loupeBitmap != null,
@@ -735,8 +779,16 @@ fun StackCamScreen(
                             AnimatedLensSwitcher(
                                 modules = uiState.availableModules,
                                 selectedKey = uiState.selectedModuleId,
+                                liveTotalZoom = uiState.totalZoom,
                                 onSelect = {
                                     haptics.buttonClick()
+                                    val baseZ = when {
+                                        it.eqFocalLength35mm in 1f..19f -> 0.6f
+                                        it.eqFocalLength35mm > 40f -> 3.0f
+                                        else -> 1.0f
+                                    }
+                                    showZoomHud = true
+                                    onZoomChange(baseZ)
                                     onSelectCameraModule(it)
                                 }
                             )
@@ -893,6 +945,7 @@ private fun MiniHistogramPill(bins: FloatArray) {
 private fun AnimatedLensSwitcher(
     modules: List<CameraModule>,
     selectedKey: String?,
+    liveTotalZoom: Float = 1f,
     onSelect: (CameraModule) -> Unit
 ) {
     val c = LocalStackColors.current
@@ -931,8 +984,13 @@ private fun AnimatedLensSwitcher(
                         .clickable { if (!isSel) onSelect(mod) },
                     contentAlignment = Alignment.Center
                 ) {
+                    val displayLabel = if (isSel && abs(liveTotalZoom - 1f) > 0.08f && abs(liveTotalZoom - 0.6f) > 0.08f && abs(liveTotalZoom - 3f) > 0.08f) {
+                        String.format(Locale.US, "%.1fx", liveTotalZoom)
+                    } else {
+                        mod.label
+                    }
                     Text(
-                        text = mod.label,
+                        text = displayLabel,
                         style = tabular(MaterialTheme.typography.labelSmall),
                         fontWeight = if (isSel) FontWeight.Bold else FontWeight.Medium,
                         color = if (isSel) c.onAccent else c.hudText
